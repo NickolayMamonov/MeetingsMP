@@ -25,10 +25,10 @@ and is not evidence of a pinned-library incompatibility.
 | Probe | Wasm compile result | Evidence boundary |
 | --- | --- | --- |
 | Kotlin/toolchain | Passed | Nonempty common source consumes serialization, coroutines, datetime, compiler serialization generation, and the convention-added `androidx.annotation:annotation:1.9.1` API. |
-| Ktor | Passed | Configures the pinned Ktor client, CIO engine, JSON content negotiation, auth, and logging. No request is sent. |
+| Ktor | Passed | Configures the pinned Ktor client, CIO engine, JSON content negotiation, bearer token callback, and logging with authorization-header sanitization. No request is sent. |
 | Ktorfit/KSP | Passed | Real KSP processor output and generated factory compile input are verified; fixture uses the production generic factory pattern. |
 | Settings | Passed | Resolves and compiles core `Settings()`/write use; the Wasm test variant also resolves. No browser storage is executed. |
-| DI/lifecycle | Passed | Consumes Koin module and ViewModel DSL, Koin Compose ViewModel, and the pinned lifecycle artifacts. |
+| DI/lifecycle | Passed | Compiles Koin service registration and retrieval using `koinApplication`, plus the Koin ViewModel DSL/Compose and pinned lifecycle APIs. No application services are initialized. |
 | Compose/resources | Passed | Consumes runtime, foundation, Material3, UI, resource accessor generation, and a fixture resource. No UI is rendered. |
 
 The results certify only these small source fixtures and the exact resolved
@@ -339,8 +339,11 @@ package probe.ktor
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.auth.Auth
+import io.ktor.client.plugins.auth.providers.BearerTokens
+import io.ktor.client.plugins.auth.providers.bearer
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.logging.Logging
+import io.ktor.http.HttpHeaders
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -350,10 +353,21 @@ data class ResponsePayload(val value: String)
 
 fun configuredClient(): HttpClient = HttpClient(CIO) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
-    install(Auth)
-    install(Logging)
+    install(Auth) {
+        bearer {
+            loadTokens { BearerTokens("fixture-access", "fixture-refresh") }
+            sendWithoutRequest { request -> request.url.host == "example.invalid" }
+        }
+    }
+    install(Logging) {
+        sanitizeHeader { header -> header == HttpHeaders.Authorization }
+    }
 }
 ```
+
+The bearer token strings are inert fixture literals, the request host is the
+reserved `example.invalid`, and the fixture client is never used to issue a
+request. The probe validates configuration APIs only.
 
 `ktorfit/build.gradle.kts`
 
@@ -482,11 +496,19 @@ import androidx.lifecycle.ViewModel
 import androidx.compose.runtime.Composable
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.module.dsl.viewModelOf
+import org.koin.dsl.koinApplication
 import org.koin.dsl.module
 
 class ProbeViewModel : ViewModel()
+class ProbeService
 
-val probeModule = module { viewModelOf(::ProbeViewModel) }
+val probeModule = module {
+    single { ProbeService() }
+    viewModelOf(::ProbeViewModel)
+}
+
+fun resolveRegisteredService(): ProbeService =
+    koinApplication { modules(probeModule) }.koin.get()
 
 @Composable
 fun diProbe(): ProbeViewModel = koinViewModel()
