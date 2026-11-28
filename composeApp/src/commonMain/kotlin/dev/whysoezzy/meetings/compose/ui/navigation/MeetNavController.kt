@@ -2,6 +2,9 @@ package dev.whysoezzy.meetings.compose.ui.navigation
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -20,7 +23,7 @@ class MeetNavController(private val startRoute: MeetRoute) {
     /**
      * The current route displayed on screen.
      */
-    var currentRoute: MeetRoute = startRoute
+    var currentRoute: MeetRoute by mutableStateOf(startRoute)
         private set
 
     /**
