@@ -24,7 +24,7 @@ and is not evidence of a pinned-library incompatibility.
 
 | Probe | Wasm compile result | Evidence boundary |
 | --- | --- | --- |
-| Kotlin/toolchain | Passed | Nonempty common source consumes serialization, coroutines, datetime, and compiler serialization generation. |
+| Kotlin/toolchain | Passed | Nonempty common source consumes serialization, coroutines, datetime, compiler serialization generation, and the convention-added `androidx.annotation:annotation:1.9.1` API. |
 | Ktor | Passed | Configures the pinned Ktor client, CIO engine, JSON content negotiation, auth, and logging. No request is sent. |
 | Ktorfit/KSP | Passed | Real KSP processor output and generated factory compile input are verified; fixture uses the production generic factory pattern. |
 | Settings | Passed | Resolves and compiles core `Settings()`/write use; the Wasm test variant also resolves. No browser storage is executed. |
@@ -80,6 +80,10 @@ Wasm variants for the direct common dependencies used by each probe:
 - Settings 1.3.0 selects `multiplatform-settings-wasm-js`,
   `multiplatform-settings-no-arg-wasm-js`, and
   `multiplatform-settings-test-wasm-js`.
+- `androidx.annotation:annotation:1.9.1`, added by `kmp.library.base`, selects
+  the published `annotation-wasm-js` variant. The toolchain fixture compiles
+  the common `@VisibleForTesting` API against that selected variant; Android
+  resource-only `@StringRes` is not claimed as common API support.
 - Koin 4.0.2 selects `koin-core-wasm-js`, `koin-compose-wasm-js`,
   `koin-compose-viewmodel-wasm-js`, and `koin-core-viewmodel-wasm-js`.
 - Compose 1.10.0 and Material3 1.10.0-alpha05 resolve their `wasm-js`
@@ -107,6 +111,7 @@ are the evidence for the actual pin/variant combination; release notes alone
 are not treated as a compile result.
 
 - Kotlin 2.3.0: [JetBrains/Kotlin pinned source](https://github.com/JetBrains/kotlin/tree/f95cb2f7693a15966fd8fd9b1d78d440545e7b66).
+- AndroidX annotation 1.9.1: [published versioned module metadata](https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.module), redirecting Wasm JS to `annotation-wasm-js:1.9.1`.
 - Compose Multiplatform 1.10.0: [JetBrains/compose-multiplatform pinned source](https://github.com/JetBrains/compose-multiplatform/tree/ed8a2c17d831b223409a21bf9e17a82d05208d81); [runtime module metadata](https://repo.maven.apache.org/maven2/org/jetbrains/compose/runtime/runtime/1.10.0/runtime-1.10.0.module); [Material3 module metadata](https://repo.maven.apache.org/maven2/org/jetbrains/compose/material3/material3/1.10.0-alpha05/material3-1.10.0-alpha05.module); [resources module metadata](https://repo.maven.apache.org/maven2/org/jetbrains/compose/components/components-resources/1.10.0/components-resources-1.10.0.module).
 - Ktor 3.4.1: [ktorio/ktor pinned source](https://github.com/ktorio/ktor/tree/c6c1a5c9b28ab73c447f1edb774dc8188b88172d); [published CIO 3.4.1 module metadata](https://repo.maven.apache.org/maven2/io/ktor/ktor-client-cio/3.4.1/ktor-client-cio-3.4.1.module).
 - Ktorfit 2.7.3: [Foso/Ktorfit pinned source](https://github.com/Foso/Ktorfit/tree/0b545500e4de9bab4230740f491190b8ce6745e0); [published Ktorfit 2.7.3 Wasm module metadata](https://repo.maven.apache.org/maven2/de/jensklingenberg/ktorfit/ktorfit-lib-light/2.7.3/ktorfit-lib-light-2.7.3.module).
@@ -273,6 +278,7 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.datetime)
+            implementation("androidx.annotation:annotation:1.9.1")
         }
     }
 }
@@ -288,9 +294,13 @@ import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import androidx.annotation.VisibleForTesting
 
 @Serializable
 data class Payload(val label: String, val epochMillis: Long)
+
+@VisibleForTesting
+const val PROBE_ANNOTATION_API: Int = 1
 
 suspend fun toolchainProbe(): String {
     delay(1)
