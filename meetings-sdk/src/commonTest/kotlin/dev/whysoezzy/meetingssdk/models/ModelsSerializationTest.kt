@@ -1,11 +1,20 @@
 package dev.whysoezzy.meetingssdk.models
 
 import dev.whysoezzy.meetingssdk.models.dto.MeetingAddressDto
+import dev.whysoezzy.meetingssdk.models.dto.CommunityHostDto
 import dev.whysoezzy.meetingssdk.models.dto.MeetingDto
+import dev.whysoezzy.meetingssdk.models.dto.MeetingInfoDto
 import dev.whysoezzy.meetingssdk.models.dto.MeetingTagDto
+import dev.whysoezzy.meetingssdk.models.dto.PersonDto
+import dev.whysoezzy.meetingssdk.models.dto.PersonHostDto
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -185,4 +194,161 @@ class ModelsSerializationTest {
         assertNull(dto.externalUrl, "Missing externalUrl should default to null")
         assertFalse(dto.isOnline, "Missing isOnline should default to false")
     }
+
+    @Test
+    fun meetingDto_roundTrip_preservesAllPublicFieldsAndNestedValues() {
+        val dto = completeMeetingDto()
+        val encodingJson = Json { encodeDefaults = true }
+        val encoded = encodingJson.encodeToString(dto)
+        val decoded = encodingJson.decodeFromString<MeetingDto>(encoded)
+        val encodedObject = encodingJson.encodeToJsonElement(dto) as JsonObject
+
+        assertEquals(dto, decoded)
+        assertEquals(
+            setOf(
+                "id",
+                "imageUrl",
+                "title",
+                "description",
+                "time",
+                "date",
+                "address",
+                "tags",
+                "personHost",
+                "communityHost",
+                "participants",
+                "meetingStatus",
+                "isUserInParticipants",
+                "capacity",
+                "source",
+                "externalUrl",
+                "isOnline",
+            ),
+            encodedObject.keys,
+        )
+        assertEquals("1718668800123", encodedObject.getValue("time").toString())
+        assertEquals("\"2024-06-18\"", encodedObject.getValue("date").toString())
+    }
+
+    private fun completeMeetingDto() =
+        MeetingDto(
+            id = 1234567890123L,
+            imageUrl = "https://example.com/meeting.png",
+            title = "Complete meeting",
+            description = "Every public field is represented",
+            time = 1718668800123L,
+            date = "2024-06-18",
+            address = MeetingAddressDto("Moscow", 55.7558, 37.6173),
+            tags = listOf(MeetingTagDto(10L, "Kotlin")),
+            personHost = PersonHostDto(
+                11L, "Ada", "Lovelace", "Host bio", "https://example.com/ada.png",
+            ),
+            communityHost = CommunityHostDto(
+                id = 12L,
+                title = "Kotlin Community",
+                description = "Community description",
+                imageUrl = "https://example.com/community.png",
+                meetingsInfo = listOf(
+                    MeetingInfoDto(
+                        13L,
+                        "Previous meetup",
+                        "https://example.com/previous.png",
+                        "2024-05-18",
+                    ),
+                ),
+            ),
+            participants = listOf(
+                PersonDto(
+                    14L,
+                    "Grace",
+                    "Hopper",
+                    "https://example.com/grace.png",
+                    "Bio",
+                    "Organizer",
+                ),
+            ),
+            meetingStatus = "ACTIVE",
+            isUserInParticipants = true,
+            capacity = 75,
+            source = "MANUAL",
+            externalUrl = "https://example.com/register",
+            isOnline = false,
+        )
+
+    @Test
+    fun meetingDto_deserialization_capacityDefaultsAndValuesArePreserved() {
+        val absentCapacity = meetingJson(includeCapacity = false)
+
+        assertNull(Json.decodeFromString<MeetingDto>(absentCapacity).capacity)
+        assertNull(json.decodeFromString<MeetingDto>(absentCapacity).capacity)
+        assertNull(json.decodeFromString<MeetingDto>(meetingJson(capacity = "null")).capacity)
+        assertEquals(0, json.decodeFromString<MeetingDto>(meetingJson(capacity = "0")).capacity)
+        assertEquals(50, json.decodeFromString<MeetingDto>(meetingJson(capacity = "50")).capacity)
+    }
+
+    @Test
+    fun meetingDto_deserialization_preservesExplicitSourceValues() {
+        listOf("MANUAL", "TIMEPAD", "INTERNAL").forEach { source ->
+            val dto = json.decodeFromString<MeetingDto>(
+                meetingJson(
+                    metadata = "\"source\": \"$source\", " +
+                        "\"externalUrl\": \"https://example.com/event\", \"isOnline\": true",
+                ),
+            )
+
+            assertEquals(source, dto.source)
+            assertEquals("https://example.com/event", dto.externalUrl)
+            assertTrue(dto.isOnline)
+        }
+
+        val omittedMetadata = json.decodeFromString<MeetingDto>(
+            meetingJson(includeCapacity = false),
+        )
+        assertEquals("INTERNAL", omittedMetadata.source)
+        assertNull(omittedMetadata.externalUrl)
+        assertFalse(omittedMetadata.isOnline)
+    }
+
+    @Test
+    fun meetingDto_deserialization_invalidRequiredValuesThrowSerializationException() {
+        assertFailsWith<SerializationException> {
+            json.decodeFromString<MeetingDto>(meetingJson().replace("\"id\": 1,", ""))
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromString<MeetingDto>(meetingJson().replace("\"time\": 1718668800000,", ""))
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromString<MeetingDto>(
+                meetingJson().replace(
+                    "\"address\": {\"address\": \"Moscow\", \"latitude\": 55.7558, \"longitude\": 37.6173}",
+                    "\"address\": []",
+                ),
+            )
+        }
+    }
+
+    private fun meetingJson(
+        metadata: String = "",
+        capacity: String = "50",
+        includeCapacity: Boolean = true,
+    ): String =
+        """
+        {
+            "id": 1,
+            "imageUrl": "https://example.com/img.png",
+            "title": "Test Meeting",
+            "description": "Description",
+            "time": 1718668800000,
+            "date": "2024-06-18",
+            "address": {"address": "Moscow", "latitude": 55.7558, "longitude": 37.6173},
+            "tags": [{"id": 10, "text": "Kotlin"}],
+            "personHost": null,
+            "communityHost": null,
+            "participants": [],
+            "meetingStatus": "ACTIVE",
+            "isUserInParticipants": false
+            ${if (includeCapacity) ""","capacity": $capacity""" else ""}
+            ${if (metadata.isNotEmpty()) ",$metadata" else ""}
+        }
+        """.trimIndent()
 }
