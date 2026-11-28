@@ -18,7 +18,7 @@ data class MeetingDto(
     @SerialName("participants") val participants: List<PersonDto>,
     @SerialName("meetingStatus") val meetingStatus: String,
     @SerialName("isUserInParticipants") val isUserInParticipants: Boolean,
-    @SerialName("capacity") val capacity: Int?,
+    @SerialName("capacity") val capacity: Int? = null,
     @SerialName("source") val source: String = "INTERNAL",
     @SerialName("externalUrl") val externalUrl: String? = null,
     @SerialName("isOnline") val isOnline: Boolean = false,
