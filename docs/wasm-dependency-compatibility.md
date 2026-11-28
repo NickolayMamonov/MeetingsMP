@@ -289,12 +289,12 @@ kotlin {
 ```kotlin
 package probe.toolchain
 
+import androidx.annotation.VisibleForTesting
 import kotlinx.datetime.Clock
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import androidx.annotation.VisibleForTesting
 
 @Serializable
 data class Payload(val label: String, val epochMillis: Long)
