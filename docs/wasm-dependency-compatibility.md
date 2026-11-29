@@ -367,11 +367,16 @@ fun configuredClient(): HttpClient = HttpClient(CIO) {
         sanitizeHeader { header -> header == HttpHeaders.Authorization }
     }
 }
+
+fun closeConfiguredClient() {
+    configuredClient().close()
+}
 ```
 
 The bearer token strings are inert fixture literals, the request host is the
-reserved `example.invalid`, and the fixture client is never used to issue a
-request. The probe validates configuration APIs only.
+reserved `example.invalid`, and no request is issued. The close helper is a
+compile-time lifecycle probe; the fixture functions are not executed by the
+compile task.
 
 `ktorfit/build.gradle.kts`
 
