@@ -61,9 +61,10 @@ and usages under their `commonMain` source sets.
 | `composeApp:commonTest` | `org.jetbrains.kotlin:kotlin-test` **2.3.0**. |
 | Plugins / build toolchain | Kotlin Multiplatform and serialization **2.3.0**; Kotlin Compose compiler **2.3.0**; Compose Multiplatform Gradle plugin **1.10.0**; KSP **2.3.0**; Ktorfit Gradle plugin **2.7.3**; Gradle wrapper **8.14.3**; AGP **8.11.2** for Android builds. The isolated probes use JDK **21.0.10**. |
 
-`Coil` and `Paging` are absent: a case-insensitive search of tracked Kotlin,
-Gradle Kotlin, and version-catalog files found no references, aliases, plugin
-or dependency declarations. They were not added to the probes.
+No actual Coil or Paging imports/usages, version-catalog aliases, Gradle plugin
+or dependency declarations were found in tracked Kotlin, Gradle Kotlin, and
+version-catalog files. A comment mention is not an integration. Neither library
+was added to the probes.
 
 ## Resolved Wasm variants and version skew
 
@@ -342,6 +343,7 @@ import io.ktor.client.plugins.auth.Auth
 import io.ktor.client.plugins.auth.providers.BearerTokens
 import io.ktor.client.plugins.auth.providers.bearer
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logging
 import io.ktor.http.HttpHeaders
 import io.ktor.serialization.kotlinx.json.json
@@ -356,10 +358,12 @@ fun configuredClient(): HttpClient = HttpClient(CIO) {
     install(Auth) {
         bearer {
             loadTokens { BearerTokens("fixture-access", "fixture-refresh") }
+            refreshTokens { BearerTokens("fixture-refreshed", "fixture-refresh") }
             sendWithoutRequest { request -> request.url.host == "example.invalid" }
         }
     }
     install(Logging) {
+        level = LogLevel.BODY
         sanitizeHeader { header -> header == HttpHeaders.Authorization }
     }
 }
