@@ -1,0 +1,312 @@
+name: SDK Apple exact-source evidence
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  apple-sdk:
+    if: github.event.pull_request.head.repo.full_name == 'NickolayMamonov/MeetingsMP' && github.event.pull_request.head.ref == 'MEE6-52'
+    name: Native Apple SDK evidence
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.0.1.app/Contents/Developer
+    steps:
+      - name: Checkout workflow revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: NickolayMamonov/MeetingsMP
+          ref: ${{ github.workflow_sha }}
+          path: ci
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Validate workflow, event, and reviewed blobs
+        id: identity
+        env:
+          H: ${{ github.event.pull_request.head.sha }}
+          E: ${{ github.sha }}
+          W: ${{ github.workflow_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_PATH: .github/workflows/apple-sdk-exact-head.yml
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          EVIDENCE_SOURCE="$RUNNER_TEMP/apple-evidence-$RUN_ID-$RUN_ATTEMPT"
+          echo "evidence_source=$EVIDENCE_SOURCE" >> "$GITHUB_OUTPUT"
+          mkdir -p "$EVIDENCE_SOURCE/logs" "$EVIDENCE_SOURCE/xml"
+          test "$HEAD_REPOSITORY" = "NickolayMamonov/MeetingsMP"
+          test "$HEAD_REF" = "MEE6-52"
+          test "$BASE_REF" = "develop"
+          test "$REPOSITORY" = "NickolayMamonov/MeetingsMP"
+          test "$WORKFLOW_PATH" = ".github/workflows/apple-sdk-exact-head.yml"
+          test "$EVENT" = "pull_request"
+          test "$(git -C ci rev-parse HEAD)" = "$W"
+          jq -n \
+            --arg H "$H" --arg E "$E" --arg W "$W" \
+            --arg base_sha "$BASE_SHA" --arg workflow_ref "$WORKFLOW_REF" \
+            --arg workflow_path "$WORKFLOW_PATH" \
+            --arg repository "$REPOSITORY" \
+            --arg event "pull_request" \
+            --arg head_repository "$HEAD_REPOSITORY" \
+            --arg head_ref "$HEAD_REF" --arg base_ref "$BASE_REF" \
+            --arg run_id "$RUN_ID" --arg run_attempt "$RUN_ATTEMPT" \
+            --arg run_url "$SERVER_URL/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" \
+            '{H:$H,E:$E,W:$W,base_sha:$base_sha,workflow_ref:$workflow_ref,workflow_path:$workflow_path,repository:$repository,event:$event,head_repository:$head_repository,head_ref:$head_ref,base_ref:$base_ref,run_id:$run_id,run_attempt:$run_attempt,run_url:$run_url,S:"ba67e3c7f3e2cdfadabcfe1de0689156ce3bd7f3"}' \
+            > "$EVIDENCE_SOURCE/identity.json"
+          git -C ci fetch --no-tags origin "$H"
+          for file in .github/workflows/apple-sdk-exact-head.yml .github/scripts/apple_sdk_evidence.py .github/scripts/test_apple_sdk_evidence.py; do
+            workflow_blob="$(git -C ci rev-parse "$W:$file")"
+            head_blob="$(git -C ci rev-parse "$H:$file")"
+            test "$workflow_blob" = "$head_blob"
+            printf '%s W=%s H=%s\n' "$file" "$workflow_blob" "$head_blob" >> "$EVIDENCE_SOURCE/logs/reviewed-blobs.log"
+          done
+
+      - name: Test evidence helper
+        id: helper-tests
+        env:
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        working-directory: ci
+        run: python3 -B -m unittest discover -s .github/scripts -p test_apple_sdk_evidence.py -v
+
+      - name: Checkout immutable MEE6-14 source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: NickolayMamonov/MeetingsMP
+          ref: ba67e3c7f3e2cdfadabcfe1de0689156ce3bd7f3
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Verify source identity and clean tree
+        id: source
+        working-directory: source
+        env:
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ba67e3c7f3e2cdfadabcfe1de0689156ce3bd7f3"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          git rev-parse HEAD > "$EVIDENCE_SOURCE/logs/source-commit.log"
+
+      - name: Set up Temurin JDK 21 arm64
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: "21"
+          architecture: aarch64
+
+      - name: Admit native Apple runner and simulator
+        id: admit
+        env:
+          RUNNER_ARCH: ${{ runner.arch }}
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          jq -n --arg status "admission_incomplete" '{schema_version:1,status:$status}' > "$EVIDENCE_SOURCE/environment.json"
+          test "$(uname -m)" = arm64
+          test "$RUNNER_ARCH" = ARM64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          test "$(xcodebuild -version | awk '/^Xcode / {print $2}')" = 26.0.1
+          test "$(xcodebuild -version | awk '/^Build version / {print $3}')" = 17A400
+          test "$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java.specification.version =/ {print $2}')" = 21
+          test "$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/os.arch =/ {print $2}')" = aarch64
+          test -n "${ImageVersion:-}"
+          python3 -c 'import sys; assert sys.version_info >= (3, 11)'
+          uname -m > "$EVIDENCE_SOURCE/logs/uname.log"
+          sw_vers > "$EVIDENCE_SOURCE/logs/sw_vers.log"
+          java -XshowSettings:properties -version > "$EVIDENCE_SOURCE/logs/java.log" 2>&1
+          xcodebuild -version > "$EVIDENCE_SOURCE/logs/xcode.log"
+          xcodebuild -showsdks > "$EVIDENCE_SOURCE/logs/sdks.log"
+          xcrun simctl list runtimes --json > "$EVIDENCE_SOURCE/runtimes.json"
+          xcrun simctl list devices available --json > "$EVIDENCE_SOURCE/devices.json"
+          cp "$EVIDENCE_SOURCE/runtimes.json" "$EVIDENCE_SOURCE/logs/simctl-runtimes.log"
+          cp "$EVIDENCE_SOURCE/devices.json" "$EVIDENCE_SOURCE/logs/simctl-devices.log"
+          python3 -B ci/.github/scripts/apple_sdk_evidence.py admit \
+            --runtimes "$EVIDENCE_SOURCE/runtimes.json" \
+            --devices "$EVIDENCE_SOURCE/devices.json" \
+            --output "$EVIDENCE_SOURCE/simulator.json"
+          SIMULATOR_UDID="$(jq -r .udid "$EVIDENCE_SOURCE/simulator.json")"
+          SIMULATOR_STATE="$(jq -r .state_before_boot "$EVIDENCE_SOURCE/simulator.json")"
+          echo "simulator_udid=$SIMULATOR_UDID" >> "$GITHUB_OUTPUT"
+          if [ "$SIMULATOR_STATE" = Shutdown ]; then
+            echo "simulator_was_shutdown=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "simulator_was_shutdown=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$SIMULATOR_STATE" = Shutdown ]; then
+            xcrun simctl boot "$SIMULATOR_UDID"
+          fi
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b 2>&1 | tee "$EVIDENCE_SOURCE/logs/simulator-bootstatus.log"
+          xcrun simctl spawn "$SIMULATOR_UDID" uname -m > "$EVIDENCE_SOURCE/logs/simulator-uname.log"
+          test "$(cat "$EVIDENCE_SOURCE/logs/simulator-uname.log")" = arm64
+          jq -n \
+            --arg image "$ImageVersion" \
+            --arg macos "$(sw_vers -productVersion)" \
+            --arg arch "$(uname -m)" \
+            --arg java "$(java -version 2>&1 | head -n 1)" \
+            --arg xcode "$(xcodebuild -version | tr '\n' ' ')" \
+            --arg sdk "$(xcodebuild -showsdks | tr '\n' ';')" \
+            --arg python "$(python3 --version)" \
+            --slurpfile simulator "$EVIDENCE_SOURCE/simulator.json" \
+            '{schema_version:1,runner_image:$image,macos:$macos,architecture:$arch,java:$java,xcode:$xcode,sdks:$sdk,python:$python,simulator:$simulator[0]}' \
+            > "$EVIDENCE_SOURCE/environment.json"
+
+      - name: Discover source Gradle tasks
+        id: discover
+        working-directory: source
+        env:
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          ./gradlew --version 2>&1 | tee "$EVIDENCE_SOURCE/logs/gradle-version.log"
+          ./gradlew :meetings-sdk:tasks --all :meetings-shared:tasks --all --console=plain 2>&1 | tee "$EVIDENCE_SOURCE/logs/gradle-tasks.log"
+          for task in \
+            :meetings-sdk:compileKotlinIosArm64 \
+            :meetings-sdk:compileKotlinIosSimulatorArm64 \
+            :meetings-shared:linkDebugFrameworkIosSimulatorArm64 \
+            :meetings-sdk:iosSimulatorArm64Test; do
+            task_name="${task##*:}"
+            ./gradlew help --task "$task" --console=plain 2>&1 | tee "$EVIDENCE_SOURCE/logs/gradle-help-$task_name.log"
+            grep -F "Detailed task information for $task" "$EVIDENCE_SOURCE/logs/gradle-help-$task_name.log"
+          done
+          grep -F -- '--device' "$EVIDENCE_SOURCE/logs/gradle-help-iosSimulatorArm64Test.log"
+
+      - name: Run exact-source Apple task gate
+        id: apple
+        if: always() && steps.admit.outcome == 'success' && steps.discover.outcome == 'success'
+        working-directory: source
+        env:
+          SIMULATOR_UDID: ${{ steps.admit.outputs.simulator_udid }}
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -uo pipefail
+          started_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo "started_at=$started_at" >> "$GITHUB_OUTPUT"
+          ./gradlew \
+            :meetings-sdk:compileKotlinIosArm64 \
+            :meetings-sdk:compileKotlinIosSimulatorArm64 \
+            :meetings-shared:linkDebugFrameworkIosSimulatorArm64 \
+            :meetings-sdk:iosSimulatorArm64Test \
+            --device "$SIMULATOR_UDID" --rerun-tasks --console=plain 2>&1 | tee "$EVIDENCE_SOURCE/logs/gradle-apple.log"
+          result=${PIPESTATUS[0]}
+          completed_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+          echo "completed_at=$completed_at" >> "$GITHUB_OUTPUT"
+          exit "$result"
+
+      - name: Capture source tree after execution
+        if: always() && steps.source.outcome == 'success'
+        working-directory: source
+        env:
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ba67e3c7f3e2cdfadabcfe1de0689156ce3bd7f3"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          if [ -d meetings-sdk/build/test-results/iosSimulatorArm64Test ]; then
+            find meetings-sdk/build/test-results/iosSimulatorArm64Test -maxdepth 1 -type f -name 'TEST-*.xml' -exec cp {} "$EVIDENCE_SOURCE/xml/" \;
+          fi
+
+      - name: Record environment details and collect evidence
+        if: always()
+        id: collect
+        working-directory: ci
+        env:
+          APPLE_EXIT_CODE: ${{ steps.apple.outputs.exit_code }}
+          APPLE_STARTED_AT: ${{ steps.apple.outputs.started_at }}
+          APPLE_COMPLETED_AT: ${{ steps.apple.outputs.completed_at }}
+          SIMULATOR_UDID: ${{ steps.admit.outputs.simulator_udid }}
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          EVIDENCE_SOURCE="${EVIDENCE_SOURCE:-$RUNNER_TEMP/apple-evidence-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}"
+          echo "evidence_source=$EVIDENCE_SOURCE" >> "$GITHUB_OUTPUT"
+          mkdir -p "$EVIDENCE_SOURCE/logs" "$EVIDENCE_SOURCE/xml"
+          test -f "$EVIDENCE_SOURCE/identity.json" || echo '{}' > "$EVIDENCE_SOURCE/identity.json"
+          test -f "$EVIDENCE_SOURCE/environment.json" || echo '{}' > "$EVIDENCE_SOURCE/environment.json"
+          if [ -f "$EVIDENCE_SOURCE/logs/gradle-apple.log" ]; then
+            task_log="$EVIDENCE_SOURCE/logs/gradle-apple.log"
+          else
+            task_log="$EVIDENCE_SOURCE/logs/not-run.log"
+            printf 'Gradle Apple task gate was not reached.\n' > "$task_log"
+          fi
+          exit_code="${APPLE_EXIT_CODE:-125}"
+          python3 -B .github/scripts/apple_sdk_evidence.py collect \
+            --identity "$EVIDENCE_SOURCE/identity.json" \
+            --environment "$EVIDENCE_SOURCE/environment.json" \
+            --task-log "$task_log" \
+            --simulator-udid "${SIMULATOR_UDID:-not-admitted}" \
+            --started-at "${APPLE_STARTED_AT:-}" \
+            --completed-at "${APPLE_COMPLETED_AT:-}" \
+            --xml-dir "$EVIDENCE_SOURCE/xml" \
+            --log-dir "$EVIDENCE_SOURCE/logs" \
+            --output "$EVIDENCE_SOURCE/payload" \
+            --exit-code "$exit_code"
+
+      - name: Upload safe evidence
+        id: upload
+        if: always() && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: apple-sdk-ba67e3c7f3e2cdfadabcfe1de0689156ce3bd7f3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.collect.outputs.evidence_source }}/payload/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: false
+
+      - name: Record public artifact identity
+        if: always()
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          {
+            echo "## Apple SDK exact-source evidence"
+            echo
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "- Artifact ID: ${ARTIFACT_ID:-unavailable}"
+            echo "- Artifact URL: ${ARTIFACT_URL:-unavailable}"
+            echo "- Archive SHA-256: ${ARTIFACT_DIGEST:-unavailable}"
+            echo "- Retention: 14 days"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Shut down selected simulator
+        if: always() && steps.admit.outputs.simulator_was_shutdown == 'true' && steps.admit.outputs.simulator_udid != ''
+        env:
+          SIMULATOR_UDID: ${{ steps.admit.outputs.simulator_udid }}
+        run: xcrun simctl shutdown "$SIMULATOR_UDID"
+
+      - name: Require complete validated evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          test "${{ steps.identity.outcome }}" = success
+          test "${{ steps.helper-tests.outcome }}" = success
+          test "${{ steps.source.outcome }}" = success
+          test "${{ steps.admit.outcome }}" = success
+          test "${{ steps.discover.outcome }}" = success
+          test "${{ steps.apple.outcome }}" = success
+          test "${{ steps.collect.outcome }}" = success
+          test "${{ steps.upload.outcome }}" = success
+          test -n "${{ steps.upload.outputs.artifact-id }}"
+          test -n "${{ steps.upload.outputs.artifact-digest }}"
+          test "${{ steps.collect.outputs.validation_passed }}" = true
