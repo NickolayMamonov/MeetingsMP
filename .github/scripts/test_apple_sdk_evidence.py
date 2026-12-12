@@ -625,6 +625,7 @@ class SimulatorSupervisionTests(unittest.TestCase):
         )
         parent_code = (
             "import signal,subprocess,sys\n"
+            "signal.signal(signal.SIGCHLD,signal.SIG_IGN)\n"
             f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\n"
             "ready=child.stdout.readline().strip()\n"
             "print(f'ready:{child.pid}:{ready}',flush=True)\n"

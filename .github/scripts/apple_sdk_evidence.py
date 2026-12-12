@@ -255,10 +255,6 @@ def _terminate_owned_process(
         "reaped": False,
         "errors": [],
     }
-    if process.poll() is not None:
-        termination["reaped"] = True
-        return termination
-
     try:
         kill_group(process.pid, signal.SIGTERM)
         termination["term_sent"] = True
@@ -267,7 +263,7 @@ def _terminate_owned_process(
     except OSError as error:
         termination["errors"].append(f"SIGTERM failed: {error}")
     term_deadline = min(monotonic() + TERMINATE_GRACE_SECONDS, total_deadline)
-    _wait_for_owned_process(process, term_deadline, monotonic)
+    leader_reaped = _wait_for_owned_process(process, term_deadline, monotonic)
 
     try:
         kill_group(process.pid, 0)
@@ -284,7 +280,9 @@ def _terminate_owned_process(
         except OSError as error:
             termination["errors"].append(f"SIGKILL failed: {error}")
     kill_deadline = min(monotonic() + KILL_REAP_SECONDS, total_deadline)
-    termination["reaped"] = _wait_for_owned_process(process, kill_deadline, monotonic)
+    termination["reaped"] = leader_reaped or _wait_for_owned_process(
+        process, kill_deadline, monotonic
+    )
     return termination
 
 
@@ -395,7 +393,7 @@ def _run_admission_phase(
                     process.wait(timeout=min(PROCESS_POLL_SECONDS, remaining))
                 except subprocess.TimeoutExpired:
                     continue
-            if process.poll() is None and terminal_status != "success":
+            if terminal_status != "success":
                 termination = _terminate_owned_process(process, monotonic, kill_group, total_deadline)
                 phase["exit_code"] = process.returncode
                 if process.returncode is not None and process.returncode < 0:
@@ -403,7 +401,7 @@ def _run_admission_phase(
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         terminal_status = "failed"
         terminal_reason = f"command could not be supervised: {error}"
-        if process is not None and process.poll() is None:
+        if process is not None:
             termination = _terminate_owned_process(process, monotonic, kill_group, total_deadline)
             phase["exit_code"] = process.returncode
             if process.returncode is not None and process.returncode < 0:
