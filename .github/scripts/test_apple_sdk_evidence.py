@@ -526,6 +526,7 @@ class PayloadVerificationTests(unittest.TestCase):
             binary = source / evidence.TEST_BINARY_PATH
             binary.parent.mkdir(parents=True)
             binary.write_bytes(TEST_BINARY)
+            binary.chmod(0o755)
             logs = root / "logs"
             logs.mkdir()
             identity = binary_identity()
