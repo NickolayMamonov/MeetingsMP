@@ -120,7 +120,7 @@ jobs:
           EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
         run: |
           set -euo pipefail
-          jq -n --arg status "admission_incomplete" '{schema_version:1,status:$status}' > "$EVIDENCE_SOURCE/environment.json"
+          jq -n --arg status "admission_incomplete" '{schema_version:2,status:$status}' > "$EVIDENCE_SOURCE/environment.json"
           test "$(uname -m)" = arm64
           test "$RUNNER_ARCH" = ARM64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
@@ -135,6 +135,10 @@ jobs:
           java -XshowSettings:properties -version > "$EVIDENCE_SOURCE/logs/java.log" 2>&1
           xcodebuild -version > "$EVIDENCE_SOURCE/logs/xcode.log"
           xcodebuild -showsdks > "$EVIDENCE_SOURCE/logs/sdks.log"
+          xcrun --find lipo > "$EVIDENCE_SOURCE/logs/lipo-path.log"
+          xcrun --find vtool > "$EVIDENCE_SOURCE/logs/vtool-path.log"
+          test -x "$(cat "$EVIDENCE_SOURCE/logs/lipo-path.log")"
+          test -x "$(cat "$EVIDENCE_SOURCE/logs/vtool-path.log")"
           xcrun simctl list runtimes --json > "$EVIDENCE_SOURCE/runtimes.json"
           xcrun simctl list devices available --json > "$EVIDENCE_SOURCE/devices.json"
           cp "$EVIDENCE_SOURCE/runtimes.json" "$EVIDENCE_SOURCE/logs/simctl-runtimes.log"
@@ -155,8 +159,6 @@ jobs:
             xcrun simctl boot "$SIMULATOR_UDID"
           fi
           xcrun simctl bootstatus "$SIMULATOR_UDID" -b 2>&1 | tee "$EVIDENCE_SOURCE/logs/simulator-bootstatus.log"
-          xcrun simctl spawn "$SIMULATOR_UDID" uname -m > "$EVIDENCE_SOURCE/logs/simulator-uname.log"
-          test "$(cat "$EVIDENCE_SOURCE/logs/simulator-uname.log")" = arm64
           jq -n \
             --arg image "$ImageVersion" \
             --arg macos "$(sw_vers -productVersion)" \
@@ -166,7 +168,7 @@ jobs:
             --arg sdk "$(xcodebuild -showsdks | tr '\n' ';')" \
             --arg python "$(python3 --version)" \
             --slurpfile simulator "$EVIDENCE_SOURCE/simulator.json" \
-            '{schema_version:1,runner_image:$image,macos:$macos,architecture:$arch,java:$java,xcode:$xcode,sdks:$sdk,python:$python,simulator:$simulator[0]}' \
+            '{schema_version:2,runner_image:$image,macos:$macos,architecture:$arch,java:$java,xcode:$xcode,sdks:$sdk,python:$python,simulator:$simulator[0]}' \
             > "$EVIDENCE_SOURCE/environment.json"
 
       - name: Discover source Gradle tasks
@@ -211,6 +213,54 @@ jobs:
           echo "exit_code=$result" >> "$GITHUB_OUTPUT"
           echo "completed_at=$completed_at" >> "$GITHUB_OUTPUT"
           exit "$result"
+
+      - name: Prove SDK test executable architecture and platform
+        id: binary
+        if: always() && steps.apple.outcome == 'success' && steps.admit.outcome == 'success'
+        working-directory: source
+        env:
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          TEST_BINARY=meetings-sdk/build/bin/iosSimulatorArm64/debugTest/test.kexe
+          test -f "$TEST_BINARY"
+          test -x "$TEST_BINARY"
+          current="$PWD"
+          for component in meetings-sdk build bin iosSimulatorArm64 debugTest test.kexe; do
+            current="$current/$component"
+            test ! -L "$current"
+          done
+          binary_path="$(realpath -e "$TEST_BINARY")"
+          test "$binary_path" = "$PWD/$TEST_BINARY"
+          lipo_path="$(xcrun --find lipo)"
+          vtool_path="$(xcrun --find vtool)"
+          test "$lipo_path" = "$(cat "$EVIDENCE_SOURCE/logs/lipo-path.log")"
+          test "$vtool_path" = "$(cat "$EVIDENCE_SOURCE/logs/vtool-path.log")"
+          size="$(stat -f '%z' "$TEST_BINARY")"
+          test "$size" -gt 0
+          digest="$(shasum -a 256 "$TEST_BINARY" | awk '{print $1}')"
+          set +e
+          xcrun lipo -archs "$TEST_BINARY" > "$EVIDENCE_SOURCE/logs/test-binary-archs.log" 2>&1
+          lipo_exit=$?
+          xcrun vtool -show-build "$TEST_BINARY" > "$EVIDENCE_SOURCE/logs/test-binary-build.log" 2>&1
+          vtool_exit=$?
+          set -e
+          jq -n \
+            --arg path "$TEST_BINARY" \
+            --argjson size "$size" \
+            --arg sha256 "$digest" \
+            --arg lipo_path "$lipo_path" --argjson lipo_exit "$lipo_exit" \
+            --arg vtool_path "$vtool_path" --argjson vtool_exit "$vtool_exit" \
+            '{path:$path,size:$size,sha256:$sha256,inspections:{lipo:{tool_path:$lipo_path,exit_code:$lipo_exit},vtool:{tool_path:$vtool_path,exit_code:$vtool_exit}}}' \
+            > "$EVIDENCE_SOURCE/logs/test-binary-identity.log"
+          jq --slurpfile binary "$EVIDENCE_SOURCE/logs/test-binary-identity.log" \
+            '.test_binary=$binary[0]' "$EVIDENCE_SOURCE/environment.json" \
+            > "$EVIDENCE_SOURCE/environment.json.tmp"
+          mv "$EVIDENCE_SOURCE/environment.json.tmp" "$EVIDENCE_SOURCE/environment.json"
+          python3 -B ci/.github/scripts/apple_sdk_evidence.py verify-binary \
+            --source-root "$PWD" \
+            --log-dir "$EVIDENCE_SOURCE/logs" \
+            --environment "$EVIDENCE_SOURCE/environment.json"
 
       - name: Capture source tree after execution
         if: always() && steps.source.outcome == 'success'
@@ -305,6 +355,7 @@ jobs:
           test "${{ steps.admit.outcome }}" = success
           test "${{ steps.discover.outcome }}" = success
           test "${{ steps.apple.outcome }}" = success
+          test "${{ steps.binary.outcome }}" = success
           test "${{ steps.collect.outcome }}" = success
           test "${{ steps.upload.outcome }}" = success
           test -n "${{ steps.upload.outputs.artifact-id }}"

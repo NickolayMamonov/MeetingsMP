@@ -19,7 +19,8 @@ MAX_XML_FILE_BYTES = 10 * 1024 * 1024
 MAX_XML_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_TESTCASES = 10_000
 MAX_LOG_BYTES = 100 * 1024 * 1024
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+TEST_BINARY_PATH = "meetings-sdk/build/bin/iosSimulatorArm64/debugTest/test.kexe"
 EXPECTED_TASKS = (
     ":meetings-sdk:compileKotlinIosArm64",
     ":meetings-sdk:compileKotlinIosSimulatorArm64",
@@ -192,6 +193,109 @@ def _read_log(root: Path, name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _verify_binary_evidence(
+    log_dir: Path,
+    environment: dict[str, object],
+    source_root: Path | None = None,
+) -> None:
+    if environment.get("schema_version") != SCHEMA_VERSION:
+        raise EvidenceError("environment schema is not the current binary-proof schema")
+    identity_path = log_dir / "test-binary-identity.log"
+    archs_path = log_dir / "test-binary-archs.log"
+    build_path = log_dir / "test-binary-build.log"
+    for path in (identity_path, archs_path, build_path):
+        if path.is_symlink() or not path.is_file():
+            raise EvidenceError(f"test executable evidence is missing or unsafe: {path.name}")
+    try:
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise EvidenceError("test executable identity log is malformed") from error
+    if not isinstance(identity, dict):
+        raise EvidenceError("test executable identity must be a JSON object")
+    if (
+        identity.get("path") != TEST_BINARY_PATH
+        or not isinstance(identity.get("size"), int)
+        or isinstance(identity.get("size"), bool)
+        or identity["size"] <= 0
+        or not isinstance(identity.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", identity["sha256"])
+    ):
+        raise EvidenceError("test executable path, size, or SHA-256 is invalid")
+    inspections = identity.get("inspections")
+    if not isinstance(inspections, dict):
+        raise EvidenceError("test executable inspection metadata is missing")
+    for name in ("lipo", "vtool"):
+        inspection = inspections.get(name)
+        if (
+            not isinstance(inspection, dict)
+            or type(inspection.get("exit_code")) is not int
+            or inspection["exit_code"] != 0
+            or not isinstance(inspection.get("tool_path"), str)
+            or not inspection["tool_path"].startswith("/")
+        ):
+            raise EvidenceError(f"{name} inspection did not complete successfully")
+    recorded = environment.get("test_binary")
+    if recorded != identity:
+        raise EvidenceError("environment executable identity differs from raw identity log")
+
+    archs = archs_path.read_text(encoding="utf-8")
+    if archs.strip().split() != ["arm64"]:
+        raise EvidenceError("SDK test executable is not exclusively arm64")
+    build = build_path.read_text(encoding="utf-8")
+    build_commands = list(re.finditer(r"(?m)^\s*cmd LC_BUILD_VERSION\s*$", build))
+    if len(build_commands) != 1:
+        raise EvidenceError("vtool output must contain exactly one LC_BUILD_VERSION")
+    command_start = build_commands[0].start()
+    load_command = list(re.finditer(r"(?m)^\s*Load command \d+\s*$", build[:command_start]))
+    if not load_command or build[load_command[-1].end() : command_start].strip():
+        raise EvidenceError("vtool output does not identify the load command")
+    block_start = load_command[-1].start()
+    following_command = re.search(r"(?m)^\s*Load command \d+\s*$", build[command_start + 1 :])
+    block_end = command_start + 1 + following_command.start() if following_command else len(build)
+    command = build[block_start:block_end]
+    lines = [line.strip() for line in command.splitlines() if line.strip()]
+    if (
+        len(lines) != 7
+        or not re.fullmatch(r"Load command \d+", lines[0])
+        or lines[1] != "cmd LC_BUILD_VERSION"
+        or not re.fullmatch(r"cmdsize \d+", lines[2])
+        or not re.fullmatch(r"platform \S+", lines[3])
+        or not re.fullmatch(r"minos \d+(?:\.\d+)*", lines[4])
+        or not re.fullmatch(r"sdk \d+(?:\.\d+)*", lines[5])
+        or not re.fullmatch(r"ntools \d+", lines[6])
+    ):
+        raise EvidenceError("vtool output has an unknown LC_BUILD_VERSION format")
+    if lines[3] != "platform IOSSIMULATOR":
+        raise EvidenceError("SDK test executable is not proven for IOSSIMULATOR")
+
+    if source_root is not None:
+        if source_root.is_symlink():
+            raise EvidenceError("source checkout root is a symlink")
+        binary = source_root / TEST_BINARY_PATH
+        current = source_root
+        for component in Path(TEST_BINARY_PATH).parts:
+            current = current / component
+            if current.is_symlink():
+                raise EvidenceError("SDK test executable path contains a symlink")
+        try:
+            resolved_root = source_root.resolve(strict=True)
+            resolved_binary = binary.resolve(strict=True)
+            resolved_binary.relative_to(resolved_root)
+        except (OSError, ValueError) as error:
+            raise EvidenceError("SDK test executable is missing or escapes source checkout") from error
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise EvidenceError("SDK test executable is not a regular executable file")
+        if binary.stat().st_size != identity["size"]:
+            raise EvidenceError("SDK test executable size differs from recorded identity")
+        hasher = hashlib.sha256()
+        with binary.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        if digest != identity["sha256"]:
+            raise EvidenceError("SDK test executable hash differs from recorded identity")
+
+
 def _verify_execution_logs(root: Path, identity: dict[str, object], environment: dict[str, object], outcomes: dict[str, object]) -> None:
     required_logs = {
         "reviewed-blobs.log",
@@ -204,7 +308,11 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
         "simctl-runtimes.log",
         "simctl-devices.log",
         "simulator-bootstatus.log",
-        "simulator-uname.log",
+        "lipo-path.log",
+        "vtool-path.log",
+        "test-binary-identity.log",
+        "test-binary-archs.log",
+        "test-binary-build.log",
         "gradle-version.log",
         "gradle-tasks.log",
         *(
@@ -235,8 +343,8 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
 
     if _read_log(root, "source-commit.log").strip() != identity["S"]:
         raise EvidenceError("source checkout log does not match approved source S")
-    if _read_log(root, "uname.log").strip() != "arm64" or _read_log(root, "simulator-uname.log").strip() != "arm64":
-        raise EvidenceError("host or simulator is not native arm64")
+    if _read_log(root, "uname.log").strip() != "arm64":
+        raise EvidenceError("host is not native arm64")
     macos_log = _read_log(root, "sw_vers.log")
     if "ProductName:	macOS" not in macos_log or f"ProductVersion:	{environment['macos']}" not in macos_log:
         raise EvidenceError("macOS inventory log disagrees with environment metadata")
@@ -265,6 +373,19 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
     )
     if selected != environment.get("simulator"):
         raise EvidenceError("selected simulator metadata differs from simctl inventory")
+    try:
+        binary_identity = json.loads(_read_log(root, "test-binary-identity.log"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise EvidenceError("test executable identity log is malformed") from error
+    if not isinstance(binary_identity, dict) or not isinstance(binary_identity.get("inspections"), dict):
+        raise EvidenceError("test executable identity log is malformed")
+    for tool in ("lipo", "vtool"):
+        inspection = binary_identity["inspections"].get(tool)
+        if not isinstance(inspection, dict) or inspection.get("tool_path") != _read_log(
+            root, f"{tool}-path.log"
+        ).strip():
+            raise EvidenceError(f"{tool} command path differs from admitted tool inventory")
+    _verify_binary_evidence(root / "logs", environment)
 
 
 def _xml_reports(root: Path) -> list[Path]:
@@ -497,6 +618,8 @@ def _verify_directory(root: Path) -> dict[str, object]:
     cases = _json_file(root / "cases.json")
     if not isinstance(environment, dict) or not isinstance(outcomes, dict) or not isinstance(cases, dict):
         raise EvidenceError("evidence metadata has invalid shape")
+    if environment.get("schema_version") != SCHEMA_VERSION:
+        raise EvidenceError("environment schema is not the current binary-proof schema")
     if outcomes.get("exit_code") != 0:
         raise EvidenceError("Gradle command did not exit successfully")
     if outcomes.get("tasks") != {task: "EXECUTED" for task in EXPECTED_TASKS}:
@@ -636,8 +759,16 @@ def collect(args: argparse.Namespace) -> None:
         and _valid_utc_interval(args.started_at, args.completed_at)
     )
     try:
-        _required_identity(_json_file(out / "identity.json"))
+        collected_identity = _required_identity(_json_file(out / "identity.json"))
+        _verify_execution_logs(
+            out,
+            collected_identity,
+            environment,
+            json.loads((out / "outcomes.json").read_text(encoding="utf-8")),
+        )
     except EvidenceError:
+        validation_passed = False
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
         validation_passed = False
     print(f"Evidence validation {'passed' if validation_passed else 'failed'}")
     output_path = os.environ.get("GITHUB_OUTPUT")
@@ -674,6 +805,18 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("directory", type=Path)
     verify_parser.set_defaults(run=verify)
+    binary_parser = commands.add_parser("verify-binary")
+    binary_parser.add_argument("--source-root", type=Path, required=True)
+    binary_parser.add_argument("--log-dir", type=Path, required=True)
+    binary_parser.add_argument("--environment", type=Path, required=True)
+
+    def verify_binary(args: argparse.Namespace) -> None:
+        environment = _json_file(args.environment)
+        if not isinstance(environment, dict):
+            raise EvidenceError("environment must be a JSON object")
+        _verify_binary_evidence(args.log_dir, environment, args.source_root)
+
+    binary_parser.set_defaults(run=verify_binary)
     args = parser.parse_args(argv)
     try:
         args.run(args)

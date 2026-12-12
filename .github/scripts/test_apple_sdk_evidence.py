@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -8,6 +9,31 @@ from unittest import mock
 import apple_sdk_evidence as evidence
 
 SIMULATOR_UUID = "00000000-0000-0000-0000-000000000001"
+TEST_BINARY = b"synthetic Mach-O identity"
+
+
+def binary_identity():
+    return {
+        "path": evidence.TEST_BINARY_PATH,
+        "size": len(TEST_BINARY),
+        "sha256": hashlib.sha256(TEST_BINARY).hexdigest(),
+        "inspections": {
+            "lipo": {"tool_path": "/Applications/Xcode/usr/bin/lipo", "exit_code": 0},
+            "vtool": {"tool_path": "/Applications/Xcode/usr/bin/vtool", "exit_code": 0},
+        },
+    }
+
+
+def binary_build(platform="IOSSIMULATOR"):
+    return (
+        "Load command 0\n"
+        "      cmd LC_BUILD_VERSION\n"
+        "  cmdsize 24\n"
+        f" platform {platform}\n"
+        "    minos 18.0\n"
+        "      sdk 26.0\n"
+        "   ntools 0\n"
+    )
 
 
 def valid_identity():
@@ -60,11 +86,20 @@ def report_tree(xml=None, count=1):
     return temporary, root
 
 
+def reseal_payload(root):
+    inventory = evidence._inventory(root)
+    (root / "SHA256SUMS").write_text(
+        "".join(f"{digest}  {name}\n" for name, digest in sorted(inventory.items())),
+        encoding="utf-8",
+    )
+
+
 def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
     (root / "logs").mkdir(exist_ok=True)
     (root / "xml").mkdir(exist_ok=True)
     (root / "identity.json").write_text(json.dumps(valid_identity()), encoding="utf-8")
     environment = {
+        "schema_version": 2,
         "architecture": "arm64",
         "macos": "15.7.1",
         "runner_image": "20261201.1",
@@ -80,6 +115,7 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
             "runtime_buildversion": "23A",
             "state_before_boot": "Shutdown",
         },
+        "test_binary": binary_identity(),
     }
     (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
     if task_log is None:
@@ -123,7 +159,11 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
         "simctl-runtimes.log": json.dumps(runtimes),
         "simctl-devices.log": json.dumps(devices),
         "simulator-bootstatus.log": "Simulator booted\n",
-        "simulator-uname.log": "arm64",
+        "lipo-path.log": "/Applications/Xcode/usr/bin/lipo\n",
+        "vtool-path.log": "/Applications/Xcode/usr/bin/vtool\n",
+        "test-binary-identity.log": json.dumps(binary_identity(), sort_keys=True),
+        "test-binary-archs.log": "arm64\n",
+        "test-binary-build.log": binary_build(),
         "gradle-version.log": "Gradle 8.14.3\n",
         "gradle-tasks.log": "Task inventory captured\n",
         "gradle-apple.log": task_log,
@@ -402,6 +442,152 @@ class PayloadVerificationTests(unittest.TestCase):
                 make_complete_payload(root, expected_xml(), task_log, exit_code)
                 with self.assertRaises(evidence.EvidenceError):
                     evidence._verify_directory(root)
+
+    def test_binary_proof_rejects_wrong_arch_platform_load_commands_and_exit(self):
+        variants = (
+            ("x86_64\n", binary_build(), None),
+            ("arm64 x86_64\n", binary_build(), None),
+            ("arm64\n", binary_build("IOS"), None),
+            ("arm64\n", binary_build("MACOS"), None),
+            ("arm64\n", "Load command 0\n cmd LC_SEGMENT_64\n platform IOSSIMULATOR\n minos 18.0\n sdk 26.0\n", None),
+            ("arm64\n", binary_build() + binary_build().replace("Load command 0", "Load command 1"), None),
+            ("", binary_build(), None),
+            ("arm64\n", "unrecognized vtool output\n", None),
+            ("arm64\n", binary_build(), {"lipo": {"tool_path": "/Applications/Xcode/usr/bin/lipo", "exit_code": 2}}),
+            ("arm64\n", binary_build(), {"vtool": {"tool_path": "/Applications/Xcode/usr/bin/vtool", "exit_code": 1}}),
+        )
+        for archs, build, inspections in variants:
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(archs=archs, build=build[:40]):
+                make_complete_payload(root, expected_xml())
+                (root / "logs" / "test-binary-archs.log").write_text(archs, encoding="utf-8")
+                (root / "logs" / "test-binary-build.log").write_text(build, encoding="utf-8")
+                if inspections:
+                    identity = binary_identity()
+                    identity["inspections"].update(inspections)
+                    (root / "logs" / "test-binary-identity.log").write_text(json.dumps(identity), encoding="utf-8")
+                    environment = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+                    environment["test_binary"] = identity
+                    (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
+                reseal_payload(root)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
+    def test_binary_proof_rejects_invalid_identity_and_legacy_schema(self):
+        variants = []
+        for field, value in (
+            ("path", "../test.kexe"),
+            ("sha256", "not-a-hash"),
+            ("size", 0),
+        ):
+            identity = binary_identity()
+            identity[field] = value
+            variants.append(identity)
+        identity = binary_identity()
+        identity["inspections"]["lipo"]["exit_code"] = 2
+        variants.append(identity)
+        for identity in variants:
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary:
+                make_complete_payload(root, expected_xml())
+                (root / "logs" / "test-binary-identity.log").write_text(json.dumps(identity), encoding="utf-8")
+                environment = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+                environment["test_binary"] = identity
+                (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
+                reseal_payload(root)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name) / "payload"
+        root.mkdir()
+        with temporary:
+            make_complete_payload(root, expected_xml())
+            environment = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+            environment["schema_version"] = 1
+            environment.pop("test_binary")
+            (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
+            (root / "logs" / "simulator-uname.log").write_text("arm64", encoding="utf-8")
+            for name in ("test-binary-identity.log", "test-binary-archs.log", "test-binary-build.log"):
+                (root / "logs" / name).unlink()
+            reseal_payload(root)
+            with self.assertRaises(evidence.EvidenceError):
+                evidence._verify_directory(root)
+
+    def test_binary_proof_checks_source_file_hash_size_and_symlink(self):
+        for mode in ("valid", "missing", "hash", "size", "symlink"):
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name)
+            source = root / "source"
+            binary = source / evidence.TEST_BINARY_PATH
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(TEST_BINARY)
+            logs = root / "logs"
+            logs.mkdir()
+            identity = binary_identity()
+            if mode == "missing":
+                binary.unlink()
+            elif mode == "hash":
+                identity["sha256"] = "0" * 64
+            elif mode == "size":
+                identity["size"] += 1
+            elif mode == "symlink":
+                target = root / "target.kexe"
+                target.write_bytes(TEST_BINARY)
+                binary.unlink()
+                try:
+                    binary.symlink_to(target)
+                except OSError:
+                    self.skipTest("symlink creation unavailable")
+            (logs / "test-binary-identity.log").write_text(json.dumps(identity), encoding="utf-8")
+            (logs / "test-binary-archs.log").write_text("arm64\n", encoding="utf-8")
+            (logs / "test-binary-build.log").write_text(binary_build(), encoding="utf-8")
+            with temporary, self.subTest(mode=mode):
+                if mode == "valid":
+                    evidence._verify_binary_evidence(logs, {"schema_version": 2, "test_binary": identity}, source)
+                else:
+                    with self.assertRaises(evidence.EvidenceError):
+                        evidence._verify_binary_evidence(logs, {"schema_version": 2, "test_binary": identity}, source)
+
+    def test_binary_metadata_must_match_raw_identity_log(self):
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name) / "payload"
+        root.mkdir()
+        with temporary:
+            make_complete_payload(root, expected_xml())
+            environment = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+            environment["test_binary"]["sha256"] = "0" * 64
+            (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
+            reseal_payload(root)
+            with self.assertRaisesRegex(evidence.EvidenceError, "differs from raw identity"):
+                evidence._verify_directory(root)
+
+    def test_xml_and_binary_are_independently_mandatory(self):
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name) / "payload"
+        root.mkdir()
+        with temporary:
+            make_complete_payload(root, expected_xml())
+            for name in ("test-binary-identity.log", "test-binary-archs.log", "test-binary-build.log"):
+                (root / "logs" / name).unlink()
+            environment = json.loads((root / "environment.json").read_text(encoding="utf-8"))
+            environment.pop("test_binary")
+            (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
+            reseal_payload(root)
+            with self.assertRaises(evidence.EvidenceError):
+                evidence._verify_directory(root)
+
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name) / "payload"
+        root.mkdir()
+        with temporary:
+            make_complete_payload(root, expected_xml().replace("refreshTokenBody_serializesCorrectly", "missingRequiredCase"))
+            with self.assertRaises(evidence.EvidenceError):
+                evidence._verify_directory(root)
 
     def test_rejects_oversized_logs(self):
         temporary = tempfile.TemporaryDirectory()
