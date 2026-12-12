@@ -4,23 +4,48 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
+import subprocess
 import shutil
+import signal
 import sys
+import tempfile
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import Callable, Iterator
 
 MAX_XML_FILES = 100
 MAX_XML_FILE_BYTES = 10 * 1024 * 1024
 MAX_XML_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_TESTCASES = 10_000
 MAX_LOG_BYTES = 100 * 1024 * 1024
-SCHEMA_VERSION = 2
+MAX_ADMISSION_LOG_BYTES = 10 * 1024 * 1024
+SCHEMA_VERSION = 3
 TEST_BINARY_PATH = "meetings-sdk/build/bin/iosSimulatorArm64/debugTest/test.kexe"
+SIMCTL = ("/usr/bin/xcrun", "simctl")
+SIGKILL = getattr(signal, "SIGKILL", 9)
+ADMISSION_BUDGET_SECONDS = 720
+BOOT_TIMEOUT_SECONDS = 120
+BOOTSTATUS_TIMEOUT_SECONDS = 480
+POST_STATE_TIMEOUT_SECONDS = 30
+DIAGNOSTIC_TIMEOUT_SECONDS = 15
+SHUTDOWN_TIMEOUT_SECONDS = 30
+TERMINATE_GRACE_SECONDS = 5
+KILL_REAP_SECONDS = 5
+PROCESS_POLL_SECONDS = 0.1
+ADMISSION_PHASE_NAMES = (
+    "boot",
+    "bootstatus",
+    "post_state",
+    "failure_devices",
+    "failure_runtimes",
+)
 EXPECTED_TASKS = (
     ":meetings-sdk:compileKotlinIosArm64",
     ":meetings-sdk:compileKotlinIosSimulatorArm64",
@@ -90,6 +115,538 @@ def _json_file(path: Path) -> object:
 
 def _write_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _atomic_write_json(path: Path, data: object) -> None:
+    if path.parent.is_symlink() or not path.parent.is_dir() or path.is_symlink():
+        raise EvidenceError(f"unsafe admission metadata path: {path.name}")
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    except OSError as error:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise EvidenceError(f"cannot persist admission metadata: {path.name}") from error
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _phase_specs(udid: str) -> dict[str, dict[str, object]]:
+    return {
+        "boot": {
+            "argv": [*SIMCTL, "boot", udid],
+            "log": "simulator-boot.log",
+            "timeout_seconds": BOOT_TIMEOUT_SECONDS,
+        },
+        "bootstatus": {
+            "argv": [*SIMCTL, "bootstatus", udid, "-b"],
+            "log": "simulator-bootstatus.log",
+            "timeout_seconds": BOOTSTATUS_TIMEOUT_SECONDS,
+        },
+        "post_state": {
+            "argv": [*SIMCTL, "list", "devices", "available", "--json"],
+            "log": "simctl-devices-after.log",
+            "timeout_seconds": POST_STATE_TIMEOUT_SECONDS,
+        },
+        "failure_devices": {
+            "argv": [*SIMCTL, "list", "devices", "available", "--json"],
+            "log": "simctl-devices-failure.log",
+            "timeout_seconds": DIAGNOSTIC_TIMEOUT_SECONDS,
+        },
+        "failure_runtimes": {
+            "argv": [*SIMCTL, "list", "runtimes", "--json"],
+            "log": "simctl-runtimes-failure.log",
+            "timeout_seconds": DIAGNOSTIC_TIMEOUT_SECONDS,
+        },
+        "shutdown": {
+            "argv": [*SIMCTL, "shutdown", udid],
+            "log": "simulator-shutdown.log",
+            "timeout_seconds": SHUTDOWN_TIMEOUT_SECONDS,
+        },
+    }
+
+
+def _kill_process_group(pid: int, signum: int) -> None:
+    os.killpg(pid, signum)
+
+
+def _phase_record(name: str, spec: dict[str, object]) -> dict[str, object]:
+    return {
+        "phase": name,
+        "status": "not_attempted",
+        "argv": spec["argv"],
+        "log": spec["log"],
+        "timeout_seconds": spec["timeout_seconds"],
+        "started_at": None,
+        "completed_at": None,
+        "deadline_monotonic": None,
+        "elapsed_seconds": 0.0,
+        "exit_code": None,
+        "signal": None,
+        "reason": None,
+        "termination": None,
+    }
+
+
+def _persist_admission(record: dict[str, object], log_path: Path, output_path: Path) -> None:
+    _atomic_write_json(log_path, record)
+    _atomic_write_json(output_path, record)
+
+
+def _append_boot_attempted() -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a", encoding="utf-8") as output:
+            output.write("simulator_boot_attempted=true\n")
+
+
+def _admission_log_bytes(log_dir: Path) -> int:
+    total = 0
+    for spec in _phase_specs("00000000-0000-0000-0000-000000000000").values():
+        path = log_dir / str(spec["log"])
+        if path.is_symlink():
+            raise EvidenceError("admission command log is a symlink")
+        if path.exists():
+            if not path.is_file():
+                raise EvidenceError("admission command log is not a regular file")
+            total += path.stat().st_size
+    return total
+
+
+def _wait_for_owned_process(
+    process: subprocess.Popen[bytes],
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> bool:
+    while process.poll() is None:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            process.wait(timeout=min(PROCESS_POLL_SECONDS, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+    return process.poll() is not None
+
+
+def _terminate_owned_process(
+    process: subprocess.Popen[bytes],
+    monotonic: Callable[[], float],
+    kill_group: Callable[[int, int], None],
+    total_deadline: float,
+) -> dict[str, object]:
+    termination: dict[str, object] = {
+        "term_sent": False,
+        "kill_sent": False,
+        "reaped": False,
+        "errors": [],
+    }
+    if process.poll() is not None:
+        termination["reaped"] = True
+        return termination
+
+    try:
+        kill_group(process.pid, signal.SIGTERM)
+        termination["term_sent"] = True
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        termination["errors"].append(f"SIGTERM failed: {error}")
+    term_deadline = min(monotonic() + TERMINATE_GRACE_SECONDS, total_deadline)
+    _wait_for_owned_process(process, term_deadline, monotonic)
+
+    try:
+        kill_group(process.pid, 0)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        termination["errors"].append(f"process-group check failed: {error}")
+    else:
+        try:
+            kill_group(process.pid, SIGKILL)
+            termination["kill_sent"] = True
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            termination["errors"].append(f"SIGKILL failed: {error}")
+    kill_deadline = min(monotonic() + KILL_REAP_SECONDS, total_deadline)
+    termination["reaped"] = _wait_for_owned_process(process, kill_deadline, monotonic)
+    return termination
+
+
+def _run_admission_phase(
+    record: dict[str, object],
+    name: str,
+    log_dir: Path,
+    log_path: Path,
+    output_path: Path,
+    total_deadline: float,
+    cancellation: Callable[[], str | None],
+    process_factory: Callable[..., subprocess.Popen[bytes]],
+    monotonic: Callable[[], float],
+    utc_now: Callable[[], str],
+    kill_group: Callable[[int, int], None],
+) -> bool:
+    phases = record["phases"]
+    phase = phases[name]
+    spec = _phase_specs(str(record["udid"]))[name]
+    started = monotonic()
+    phase_timeout = float(spec["timeout_seconds"])
+    deadline = min(started + phase_timeout, total_deadline)
+    phase["deadline_monotonic"] = deadline
+    phase["started_at"] = utc_now()
+    phase["timeout_seconds"] = max(0.0, deadline - started)
+    phase["status"] = "running"
+    _persist_admission(record, log_path, output_path)
+
+    cancellation_reason = cancellation()
+    remaining = deadline - monotonic()
+    if cancellation_reason:
+        phase["status"] = "cancelled"
+        phase["reason"] = cancellation_reason
+        phase["completed_at"] = utc_now()
+        phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        _persist_admission(record, log_path, output_path)
+        return False
+    if remaining <= 0:
+        phase["status"] = "timed_out"
+        phase["reason"] = "overall admission deadline expired before command start"
+        phase["completed_at"] = utc_now()
+        phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        _persist_admission(record, log_path, output_path)
+        return False
+
+    command_path = log_dir / str(spec["log"])
+    if command_path.is_symlink():
+        phase["status"] = "failed"
+        phase["reason"] = "command log path is a symlink"
+        phase["completed_at"] = utc_now()
+        phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        _persist_admission(record, log_path, output_path)
+        return False
+
+    process: subprocess.Popen[bytes] | None = None
+    terminal_status = "failed"
+    terminal_reason: str | None = None
+    termination: dict[str, object] | None = None
+    try:
+        with command_path.open("wb") as stream:
+            if name == "boot":
+                record["boot_attempted"] = True
+                _append_boot_attempted()
+                _persist_admission(record, log_path, output_path)
+            process = process_factory(
+                list(spec["argv"]),
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                shell=False,
+            )
+            while True:
+                cancellation_reason = cancellation()
+                if cancellation_reason:
+                    terminal_status = "cancelled"
+                    terminal_reason = cancellation_reason
+                    break
+                try:
+                    combined_log_bytes = _admission_log_bytes(log_dir)
+                except EvidenceError as error:
+                    terminal_status = "failed"
+                    terminal_reason = str(error)
+                    break
+                if combined_log_bytes > MAX_ADMISSION_LOG_BYTES:
+                    terminal_status = "failed"
+                    terminal_reason = "combined simulator admission log limit exceeded"
+                    break
+                exit_code = process.poll()
+                if exit_code is not None:
+                    phase["exit_code"] = exit_code
+                    if monotonic() >= deadline or monotonic() >= total_deadline:
+                        terminal_status = "timed_out"
+                        terminal_reason = "command completed after its deadline"
+                    elif exit_code == 0:
+                        terminal_status = "success"
+                    else:
+                        terminal_status = "failed"
+                        terminal_reason = f"command exited with status {exit_code}"
+                        if exit_code < 0:
+                            phase["signal"] = -exit_code
+                    break
+                remaining = min(deadline - monotonic(), total_deadline - monotonic())
+                if remaining <= 0:
+                    terminal_status = "timed_out"
+                    terminal_reason = "command deadline expired"
+                    break
+                try:
+                    process.wait(timeout=min(PROCESS_POLL_SECONDS, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+            if process.poll() is None and terminal_status != "success":
+                termination = _terminate_owned_process(process, monotonic, kill_group, total_deadline)
+                phase["exit_code"] = process.returncode
+                if process.returncode is not None and process.returncode < 0:
+                    phase["signal"] = -process.returncode
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        terminal_status = "failed"
+        terminal_reason = f"command could not be supervised: {error}"
+        if process is not None and process.poll() is None:
+            termination = _terminate_owned_process(process, monotonic, kill_group, total_deadline)
+            phase["exit_code"] = process.returncode
+            if process.returncode is not None and process.returncode < 0:
+                phase["signal"] = -process.returncode
+
+    phase["status"] = terminal_status
+    phase["reason"] = terminal_reason
+    phase["termination"] = termination
+    phase["completed_at"] = utc_now()
+    phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+    _persist_admission(record, log_path, output_path)
+    return terminal_status == "success"
+
+
+def _run_simulator_admission(
+    selection: object,
+    log_dir: Path,
+    output_path: Path,
+    process_factory: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+    monotonic: Callable[[], float] = time.monotonic,
+    utc_now: Callable[[], str] = _utc_now,
+    kill_group: Callable[[int, int], None] = _kill_process_group,
+    cancellation: Callable[[], str | None] = lambda: None,
+) -> dict[str, object]:
+    if not isinstance(selection, dict):
+        raise EvidenceError("selected simulator metadata must be a JSON object")
+    udid = selection.get("udid")
+    runtime_id = selection.get("runtime_identifier")
+    if not isinstance(udid, str) or not SIMULATOR_UDID.fullmatch(udid):
+        raise EvidenceError("selected simulator UDID is invalid")
+    if (
+        runtime_id != "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
+        or selection.get("runtime_version") not in {"26.0", "26.0.1"}
+        or not isinstance(selection.get("runtime_buildversion"), str)
+        or not selection["runtime_buildversion"]
+    ):
+        raise EvidenceError("selected simulator runtime identity is invalid")
+
+    specs = _phase_specs(udid)
+    record: dict[str, object] = {
+        "schema_version": 1,
+        "status": "admission_incomplete",
+        "udid": udid,
+        "runtime_identifier": runtime_id,
+        "runtime_version": selection["runtime_version"],
+        "runtime_buildversion": selection["runtime_buildversion"],
+        "state_before_boot": selection.get("state_before_boot"),
+        "boot_attempted": False,
+        "already_booted": False,
+        "started_at": utc_now(),
+        "completed_at": None,
+        "monotonic_deadline": None,
+        "elapsed_seconds": 0.0,
+        "total_budget_seconds": ADMISSION_BUDGET_SECONDS,
+        "phases": {
+            name: _phase_record(name, specs[name])
+            for name in ADMISSION_PHASE_NAMES
+        },
+    }
+    started = monotonic()
+    total_deadline = started + ADMISSION_BUDGET_SECONDS
+    record["monotonic_deadline"] = total_deadline
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if log_dir.is_symlink() or output_path.parent.is_symlink():
+        raise EvidenceError("simulator admission directory is a symlink")
+    log_path = log_dir / "simulator-admission.log"
+    _persist_admission(record, log_path, output_path)
+
+    state = record["state_before_boot"]
+    if state not in {"Shutdown", "Booted"}:
+        record["status"] = "failed"
+        record["reason"] = f"unsupported initial simulator state: {state}"
+        boot = record["phases"]["boot"]
+        boot["reason"] = "unsupported initial simulator state"
+        for name in ("failure_devices", "failure_runtimes"):
+            _run_admission_phase(
+                record, name, log_dir, log_path, output_path, total_deadline,
+                cancellation, process_factory, monotonic, utc_now, kill_group,
+            )
+    else:
+        if state == "Booted":
+            record["already_booted"] = True
+            boot = record["phases"]["boot"]
+            boot["reason"] = "already_booted"
+            _persist_admission(record, log_path, output_path)
+            boot_succeeded = True
+        else:
+            boot_succeeded = _run_admission_phase(
+                record, "boot", log_dir, log_path, output_path, total_deadline,
+                cancellation, process_factory, monotonic, utc_now, kill_group,
+            )
+        if boot_succeeded:
+            bootstatus_succeeded = _run_admission_phase(
+                record, "bootstatus", log_dir, log_path, output_path, total_deadline,
+                cancellation, process_factory, monotonic, utc_now, kill_group,
+            )
+            if bootstatus_succeeded:
+                post_state_succeeded = _run_admission_phase(
+                    record, "post_state", log_dir, log_path, output_path, total_deadline,
+                    cancellation, process_factory, monotonic, utc_now, kill_group,
+                )
+                if post_state_succeeded:
+                    try:
+                        post_state = _device_from_simctl(
+                            _json_file(log_dir / "simctl-runtimes.log"),
+                            _json_file(log_dir / "simctl-devices-after.log"),
+                        )
+                    except EvidenceError as error:
+                        record["phases"]["post_state"]["status"] = "failed"
+                        record["phases"]["post_state"]["reason"] = str(error)
+                        _persist_admission(record, log_path, output_path)
+                        post_state_succeeded = False
+                    else:
+                        expected_runtime = (
+                            post_state["runtime_identifier"],
+                            post_state["runtime_version"],
+                            post_state["runtime_buildversion"],
+                        )
+                        selected_runtime = (
+                            record["runtime_identifier"],
+                            record["runtime_version"],
+                            record["runtime_buildversion"],
+                        )
+                        if (
+                            post_state["udid"] != udid
+                            or expected_runtime != selected_runtime
+                            or post_state["state_before_boot"] != "Booted"
+                        ):
+                            record["phases"]["post_state"]["status"] = "failed"
+                            record["phases"]["post_state"]["reason"] = (
+                                "post-admission inventory does not show the same available Booted simulator"
+                            )
+                            _persist_admission(record, log_path, output_path)
+                            post_state_succeeded = False
+            else:
+                post_state_succeeded = False
+        else:
+            bootstatus_succeeded = False
+            post_state_succeeded = False
+
+        if boot_succeeded and bootstatus_succeeded and post_state_succeeded:
+            record["status"] = "ready"
+        else:
+            failed_phases = [
+                phase for phase in record["phases"].values()
+                if phase["status"] in {"failed", "timed_out", "cancelled"}
+            ]
+            record["status"] = (
+                failed_phases[-1]["status"] if failed_phases else "failed"
+            )
+
+        if record["status"] != "ready":
+            for name in ("failure_devices", "failure_runtimes"):
+                _run_admission_phase(
+                    record, name, log_dir, log_path, output_path, total_deadline,
+                    cancellation, process_factory, monotonic, utc_now, kill_group,
+                )
+
+    record["completed_at"] = utc_now()
+    record["elapsed_seconds"] = max(0.0, monotonic() - started)
+    if record["status"] == "admission_incomplete":
+        record["status"] = "failed"
+    _persist_admission(record, log_path, output_path)
+    return record
+
+
+def _run_simulator_shutdown(
+    udid: str,
+    log_dir: Path,
+    output_path: Path,
+    process_factory: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
+    monotonic: Callable[[], float] = time.monotonic,
+    utc_now: Callable[[], str] = _utc_now,
+    kill_group: Callable[[int, int], None] = _kill_process_group,
+    cancellation: Callable[[], str | None] = lambda: None,
+) -> dict[str, object]:
+    if not SIMULATOR_UDID.fullmatch(udid):
+        raise EvidenceError("shutdown simulator UDID is invalid")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    started = monotonic()
+    record: dict[str, object] = {
+        "schema_version": 1,
+        "phase": "shutdown",
+        "status": "not_attempted",
+        "udid": udid,
+        "argv": [*SIMCTL, "shutdown", udid],
+        "timeout_seconds": SHUTDOWN_TIMEOUT_SECONDS,
+        "started_at": None,
+        "completed_at": None,
+        "elapsed_seconds": 0.0,
+        "exit_code": None,
+        "signal": None,
+        "reason": None,
+        "termination": None,
+    }
+    _atomic_write_json(output_path, record)
+    phase_record = {
+        "phases": {
+            "shutdown": record,
+        },
+        "udid": udid,
+    }
+    success = _run_admission_phase(
+        phase_record,
+        "shutdown",
+        log_dir,
+        log_dir / "simulator-admission.log",
+        output_path,
+        started + SHUTDOWN_TIMEOUT_SECONDS + TERMINATE_GRACE_SECONDS + KILL_REAP_SECONDS,
+        cancellation,
+        process_factory,
+        monotonic,
+        utc_now,
+        kill_group,
+    )
+    record.update(phase_record["phases"]["shutdown"])
+    record["phase"] = "shutdown"
+    record["status"] = "success" if success else record["status"]
+    record["elapsed_seconds"] = max(0.0, monotonic() - started)
+    _atomic_write_json(output_path, record)
+    return record
+
+
+@contextlib.contextmanager
+def _capture_cancellation() -> Iterator[Callable[[], str | None]]:
+    received: dict[str, str | None] = {"reason": None}
+    original_handlers = {}
+
+    def handle(signum: int, _frame: object) -> None:
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        received["reason"] = f"received {name}"
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        original_handlers[signum] = signal.signal(signum, handle)
+    try:
+        yield lambda: received["reason"]
+    finally:
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
 
 
 def _check_plain_file(path: Path, root: Path) -> None:
@@ -296,6 +853,117 @@ def _verify_binary_evidence(
             raise EvidenceError("SDK test executable hash differs from recorded identity")
 
 
+def _verify_admission_evidence(
+    root: Path,
+    environment: dict[str, object],
+    simulator: dict[str, object],
+) -> None:
+    try:
+        admission = json.loads(_read_log(root, "simulator-admission.log"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise EvidenceError("simulator admission record is malformed") from error
+    if not isinstance(admission, dict) or environment.get("admission") != admission:
+        raise EvidenceError("environment admission metadata differs from raw admission record")
+    if (
+        admission.get("schema_version") != 1
+        or admission.get("status") != "ready"
+        or environment.get("status") != "ready"
+        or admission.get("udid") != simulator.get("udid")
+        or admission.get("runtime_identifier") != simulator.get("runtime_identifier")
+        or admission.get("runtime_version") != simulator.get("runtime_version")
+        or admission.get("runtime_buildversion") != simulator.get("runtime_buildversion")
+        or admission.get("state_before_boot") != simulator.get("state_before_boot")
+        or not _valid_utc_interval(admission.get("started_at"), admission.get("completed_at"))
+    ):
+        raise EvidenceError("simulator admission identity or terminal state is invalid")
+    elapsed = admission.get("elapsed_seconds")
+    if (
+        not isinstance(elapsed, (int, float))
+        or isinstance(elapsed, bool)
+        or elapsed < 0
+        or elapsed > ADMISSION_BUDGET_SECONDS
+        or admission.get("total_budget_seconds") != ADMISSION_BUDGET_SECONDS
+        or not isinstance(admission.get("monotonic_deadline"), (int, float))
+    ):
+        raise EvidenceError("simulator admission exceeded or omitted its total deadline")
+
+    phases = admission.get("phases")
+    if not isinstance(phases, dict) or set(phases) != set(ADMISSION_PHASE_NAMES):
+        raise EvidenceError("simulator admission phase inventory is incomplete")
+    initial_state = simulator.get("state_before_boot")
+    if initial_state == "Shutdown":
+        if admission.get("boot_attempted") is not True or admission.get("already_booted") is not False:
+            raise EvidenceError("initially shutdown simulator was not booted by this job")
+        _verify_successful_phase(phases["boot"], _phase_specs(str(simulator["udid"]))["boot"])
+        _read_log(root, "simulator-boot.log")
+    elif initial_state == "Booted":
+        boot = phases["boot"]
+        if (
+            admission.get("boot_attempted") is not False
+            or admission.get("already_booted") is not True
+            or not isinstance(boot, dict)
+            or boot.get("status") != "not_attempted"
+            or boot.get("reason") != "already_booted"
+            or boot.get("argv") != _phase_specs(str(simulator["udid"]))["boot"]["argv"]
+        ):
+            raise EvidenceError("already-Booted simulator handling is not explicit")
+    else:
+        raise EvidenceError("simulator initial state is not supported")
+    for name in ("bootstatus", "post_state"):
+        _verify_successful_phase(phases[name], _phase_specs(str(simulator["udid"]))[name])
+    for name in ("failure_devices", "failure_runtimes"):
+        phase = phases[name]
+        if not isinstance(phase, dict) or phase.get("status") != "not_attempted":
+            raise EvidenceError("successful admission unexpectedly contains failure diagnostics")
+
+    try:
+        after = _device_from_simctl(
+            _json_file(root / "logs" / "simctl-runtimes.log"),
+            _json_file(root / "logs" / "simctl-devices-after.log"),
+        )
+    except EvidenceError as error:
+        raise EvidenceError("post-admission simulator inventory is invalid") from error
+    if (
+        after["udid"] != simulator.get("udid")
+        or after["runtime_identifier"] != simulator.get("runtime_identifier")
+        or after["runtime_version"] != simulator.get("runtime_version")
+        or after["runtime_buildversion"] != simulator.get("runtime_buildversion")
+        or after["state_before_boot"] != "Booted"
+    ):
+        raise EvidenceError("post-admission inventory does not show the same Booted simulator")
+
+
+def _verify_successful_phase(phase: object, spec: dict[str, object]) -> None:
+    if not isinstance(phase, dict):
+        raise EvidenceError("simulator admission phase is malformed")
+    if (
+        phase.get("status") != "success"
+        or phase.get("argv") != spec["argv"]
+        or phase.get("log") != spec["log"]
+        or phase.get("exit_code") != 0
+        or phase.get("signal") is not None
+        or phase.get("reason") is not None
+        or phase.get("termination") is not None
+        or not _valid_utc_interval(phase.get("started_at"), phase.get("completed_at"))
+    ):
+        raise EvidenceError("simulator admission command did not complete successfully")
+    elapsed = phase.get("elapsed_seconds")
+    deadline = phase.get("deadline_monotonic")
+    timeout = phase.get("timeout_seconds")
+    if (
+        not isinstance(elapsed, (int, float))
+        or isinstance(elapsed, bool)
+        or elapsed < 0
+        or not isinstance(deadline, (int, float))
+        or not isinstance(timeout, (int, float))
+        or isinstance(timeout, bool)
+        or timeout <= 0
+        or timeout > float(spec["timeout_seconds"])
+        or elapsed > timeout
+    ):
+        raise EvidenceError("simulator admission phase deadline evidence is invalid")
+
+
 def _verify_execution_logs(root: Path, identity: dict[str, object], environment: dict[str, object], outcomes: dict[str, object]) -> None:
     required_logs = {
         "reviewed-blobs.log",
@@ -307,7 +975,9 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
         "sdks.log",
         "simctl-runtimes.log",
         "simctl-devices.log",
+        "simulator-admission.log",
         "simulator-bootstatus.log",
+        "simctl-devices-after.log",
         "lipo-path.log",
         "vtool-path.log",
         "test-binary-identity.log",
@@ -373,6 +1043,10 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
     )
     if selected != environment.get("simulator"):
         raise EvidenceError("selected simulator metadata differs from simctl inventory")
+    simulator = environment.get("simulator")
+    if not isinstance(simulator, dict):
+        raise EvidenceError("admitted simulator metadata is malformed")
+    _verify_admission_evidence(root, environment, simulator)
     try:
         binary_identity = json.loads(_read_log(root, "test-binary-identity.log"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -665,6 +1339,33 @@ def admit(args: argparse.Namespace) -> None:
     print(f"Admitted simulator {selection['name']} ({selection['udid']})")
 
 
+def boot(args: argparse.Namespace) -> None:
+    selection = _json_file(args.selection)
+    with _capture_cancellation() as cancellation:
+        record = _run_simulator_admission(
+            selection,
+            args.log_dir,
+            args.output,
+            cancellation=cancellation,
+        )
+    print(f"Simulator admission status: {record['status']}")
+    if record["status"] != "ready":
+        raise EvidenceError("simulator admission did not reach a verified ready state")
+
+
+def shutdown(args: argparse.Namespace) -> None:
+    with _capture_cancellation() as cancellation:
+        record = _run_simulator_shutdown(
+            args.udid,
+            args.log_dir,
+            args.output,
+            cancellation=cancellation,
+        )
+    print(f"Simulator shutdown status: {record['status']}")
+    if record["status"] != "success":
+        raise EvidenceError("selected simulator shutdown did not complete successfully")
+
+
 def collect(args: argparse.Namespace) -> None:
     out = args.output
     if out.exists():
@@ -790,6 +1491,16 @@ def main(argv: list[str] | None = None) -> int:
     admit_parser.add_argument("--devices", type=Path, required=True)
     admit_parser.add_argument("--output", type=Path, required=True)
     admit_parser.set_defaults(run=admit)
+    boot_parser = commands.add_parser("boot")
+    boot_parser.add_argument("--selection", type=Path, required=True)
+    boot_parser.add_argument("--log-dir", type=Path, required=True)
+    boot_parser.add_argument("--output", type=Path, required=True)
+    boot_parser.set_defaults(run=boot)
+    shutdown_parser = commands.add_parser("shutdown")
+    shutdown_parser.add_argument("--udid", required=True)
+    shutdown_parser.add_argument("--log-dir", type=Path, required=True)
+    shutdown_parser.add_argument("--output", type=Path, required=True)
+    shutdown_parser.set_defaults(run=shutdown)
     collect_parser = commands.add_parser("collect")
     collect_parser.add_argument("--identity", type=Path, required=True)
     collect_parser.add_argument("--environment", type=Path, required=True)

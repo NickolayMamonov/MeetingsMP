@@ -115,12 +115,13 @@ jobs:
 
       - name: Admit native Apple runner and simulator
         id: admit
+        timeout-minutes: 15
         env:
           RUNNER_ARCH: ${{ runner.arch }}
           EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
         run: |
           set -euo pipefail
-          jq -n --arg status "admission_incomplete" '{schema_version:2,status:$status}' > "$EVIDENCE_SOURCE/environment.json"
+          jq -n --arg status "admission_incomplete" '{schema_version:3,status:$status}' > "$EVIDENCE_SOURCE/environment.json"
           test "$(uname -m)" = arm64
           test "$RUNNER_ARCH" = ARM64
           test "$(sw_vers -productVersion | cut -d. -f1)" = 15
@@ -148,17 +149,11 @@ jobs:
             --devices "$EVIDENCE_SOURCE/devices.json" \
             --output "$EVIDENCE_SOURCE/simulator.json"
           SIMULATOR_UDID="$(jq -r .udid "$EVIDENCE_SOURCE/simulator.json")"
-          SIMULATOR_STATE="$(jq -r .state_before_boot "$EVIDENCE_SOURCE/simulator.json")"
           echo "simulator_udid=$SIMULATOR_UDID" >> "$GITHUB_OUTPUT"
-          if [ "$SIMULATOR_STATE" = Shutdown ]; then
-            echo "simulator_was_shutdown=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "simulator_was_shutdown=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$SIMULATOR_STATE" = Shutdown ]; then
-            xcrun simctl boot "$SIMULATOR_UDID"
-          fi
-          xcrun simctl bootstatus "$SIMULATOR_UDID" -b 2>&1 | tee "$EVIDENCE_SOURCE/logs/simulator-bootstatus.log"
+          python3 -B ci/.github/scripts/apple_sdk_evidence.py boot \
+            --selection "$EVIDENCE_SOURCE/simulator.json" \
+            --log-dir "$EVIDENCE_SOURCE/logs" \
+            --output "$EVIDENCE_SOURCE/admission.json"
           jq -n \
             --arg image "$ImageVersion" \
             --arg macos "$(sw_vers -productVersion)" \
@@ -168,7 +163,8 @@ jobs:
             --arg sdk "$(xcodebuild -showsdks | tr '\n' ';')" \
             --arg python "$(python3 --version)" \
             --slurpfile simulator "$EVIDENCE_SOURCE/simulator.json" \
-            '{schema_version:2,runner_image:$image,macos:$macos,architecture:$arch,java:$java,xcode:$xcode,sdks:$sdk,python:$python,simulator:$simulator[0]}' \
+            --slurpfile admission "$EVIDENCE_SOURCE/admission.json" \
+            '{schema_version:3,status:"ready",runner_image:$image,macos:$macos,architecture:$arch,java:$java,xcode:$xcode,sdks:$sdk,python:$python,simulator:$simulator[0],admission:$admission[0]}' \
             > "$EVIDENCE_SOURCE/environment.json"
 
       - name: Discover source Gradle tasks
@@ -257,7 +253,7 @@ jobs:
             '.test_binary=$binary[0]' "$EVIDENCE_SOURCE/environment.json" \
             > "$EVIDENCE_SOURCE/environment.json.tmp"
           mv "$EVIDENCE_SOURCE/environment.json.tmp" "$EVIDENCE_SOURCE/environment.json"
-          python3 -B ci/.github/scripts/apple_sdk_evidence.py verify-binary \
+          python3 -B "$GITHUB_WORKSPACE/ci/.github/scripts/apple_sdk_evidence.py" verify-binary \
             --source-root "$PWD" \
             --log-dir "$EVIDENCE_SOURCE/logs" \
             --environment "$EVIDENCE_SOURCE/environment.json"
@@ -292,6 +288,12 @@ jobs:
           mkdir -p "$EVIDENCE_SOURCE/logs" "$EVIDENCE_SOURCE/xml"
           test -f "$EVIDENCE_SOURCE/identity.json" || echo '{}' > "$EVIDENCE_SOURCE/identity.json"
           test -f "$EVIDENCE_SOURCE/environment.json" || echo '{}' > "$EVIDENCE_SOURCE/environment.json"
+          if [ -f "$EVIDENCE_SOURCE/logs/simulator-admission.log" ] && jq -e 'type == "object"' "$EVIDENCE_SOURCE/logs/simulator-admission.log" > /dev/null; then
+            jq --slurpfile admission "$EVIDENCE_SOURCE/logs/simulator-admission.log" \
+              '.admission=$admission[0]' "$EVIDENCE_SOURCE/environment.json" \
+              > "$EVIDENCE_SOURCE/environment.json.tmp"
+            mv "$EVIDENCE_SOURCE/environment.json.tmp" "$EVIDENCE_SOURCE/environment.json"
+          fi
           if [ -f "$EVIDENCE_SOURCE/logs/gradle-apple.log" ]; then
             task_log="$EVIDENCE_SOURCE/logs/gradle-apple.log"
           else
@@ -340,10 +342,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Shut down selected simulator
-        if: always() && steps.admit.outputs.simulator_was_shutdown == 'true' && steps.admit.outputs.simulator_udid != ''
+        if: always() && steps.admit.outputs.simulator_boot_attempted == 'true' && steps.admit.outputs.simulator_udid != ''
+        timeout-minutes: 2
+        working-directory: ci
         env:
           SIMULATOR_UDID: ${{ steps.admit.outputs.simulator_udid }}
-        run: xcrun simctl shutdown "$SIMULATOR_UDID"
+          EVIDENCE_SOURCE: ${{ steps.identity.outputs.evidence_source }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/apple_sdk_evidence.py shutdown \
+            --udid "$SIMULATOR_UDID" \
+            --log-dir "$EVIDENCE_SOURCE/logs" \
+            --output "$EVIDENCE_SOURCE/shutdown.json"
 
       - name: Require complete validated evidence
         if: always()

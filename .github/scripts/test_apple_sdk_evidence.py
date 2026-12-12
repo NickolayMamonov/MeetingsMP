@@ -1,6 +1,12 @@
 import hashlib
 import json
 import os
+import re
+import shlex
+import signal
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +40,82 @@ def binary_build(platform="IOSSIMULATOR"):
         "      sdk 26.0\n"
         "   ntools 0\n"
     )
+
+
+def simulator_inventory(state, udid=SIMULATOR_UUID, runtime_version="26.0"):
+    runtime_id = "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
+    return {
+        "runtimes": [
+            {
+                "identifier": runtime_id,
+                "version": runtime_version,
+                "buildversion": "23A",
+                "isAvailable": True,
+            }
+        ],
+        "devices": {
+            runtime_id: [
+                {
+                    "name": "iPhone 16",
+                    "udid": udid,
+                    "isAvailable": True,
+                    "state": state,
+                }
+            ]
+        },
+    }
+
+
+def selected_simulator(state="Shutdown"):
+    return {
+        "name": "iPhone 16",
+        "udid": SIMULATOR_UUID,
+        "runtime_identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+        "runtime_version": "26.0",
+        "runtime_buildversion": "23A",
+        "state_before_boot": state,
+    }
+
+
+def admission_record(state="Shutdown"):
+    specs = evidence._phase_specs(SIMULATOR_UUID)
+    phases = {}
+    for name in evidence.ADMISSION_PHASE_NAMES:
+        spec = specs[name]
+        if name == "boot" and state == "Booted":
+            phases[name] = {
+                **evidence._phase_record(name, spec),
+                "reason": "already_booted",
+            }
+        elif name.startswith("failure_"):
+            phases[name] = evidence._phase_record(name, spec)
+        else:
+            phases[name] = {
+                **evidence._phase_record(name, spec),
+                "status": "success",
+                "started_at": "2026-12-10T00:00:00Z",
+                "completed_at": "2026-12-10T00:00:00Z",
+                "deadline_monotonic": 120.0,
+                "elapsed_seconds": 0.0,
+                "exit_code": 0,
+            }
+    return {
+        "schema_version": 1,
+        "status": "ready",
+        "udid": SIMULATOR_UUID,
+        "runtime_identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+        "runtime_version": "26.0",
+        "runtime_buildversion": "23A",
+        "state_before_boot": state,
+        "boot_attempted": state == "Shutdown",
+        "already_booted": state == "Booted",
+        "started_at": "2026-12-10T00:00:00Z",
+        "completed_at": "2026-12-10T00:00:01Z",
+        "monotonic_deadline": 720.0,
+        "elapsed_seconds": 1.0,
+        "total_budget_seconds": 720,
+        "phases": phases,
+    }
 
 
 def valid_identity():
@@ -98,8 +180,10 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
     (root / "logs").mkdir(exist_ok=True)
     (root / "xml").mkdir(exist_ok=True)
     (root / "identity.json").write_text(json.dumps(valid_identity()), encoding="utf-8")
+    admission = admission_record()
     environment = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "status": "ready",
         "architecture": "arm64",
         "macos": "15.7.1",
         "runner_image": "20261201.1",
@@ -115,6 +199,7 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
             "runtime_buildversion": "23A",
             "state_before_boot": "Shutdown",
         },
+        "admission": admission,
         "test_binary": binary_identity(),
     }
     (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
@@ -143,6 +228,7 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
             ]
         }
     }
+    devices_after = simulator_inventory("Booted")["devices"]
     blobs = (
         ".github/workflows/apple-sdk-exact-head.yml",
         ".github/scripts/apple_sdk_evidence.py",
@@ -158,7 +244,10 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
         "sdks.log": "iOS 26.0\niOS Simulator 26.0\n",
         "simctl-runtimes.log": json.dumps(runtimes),
         "simctl-devices.log": json.dumps(devices),
+        "simulator-admission.log": json.dumps(admission, sort_keys=True),
+        "simulator-boot.log": "",
         "simulator-bootstatus.log": "Simulator booted\n",
+        "simctl-devices-after.log": json.dumps({"devices": devices_after}),
         "lipo-path.log": "/Applications/Xcode/usr/bin/lipo\n",
         "vtool-path.log": "/Applications/Xcode/usr/bin/vtool\n",
         "test-binary-identity.log": json.dumps(binary_identity(), sort_keys=True),
@@ -195,6 +284,379 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
         "".join(f"{digest}  {name}\n" for name, digest in sorted(inventory.items())),
         encoding="utf-8",
     )
+
+
+class FakeClock:
+    def __init__(self):
+        self.value = 0.0
+
+    def monotonic(self):
+        return self.value
+
+    def utc_now(self):
+        return "2026-12-10T00:00:00Z"
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+class FakeProcess:
+    def __init__(self, pid, clock, exit_code, output, hangs, stdout):
+        self.pid = pid
+        self.clock = clock
+        self.returncode = None if hangs else exit_code
+        self.waited_seconds = 0.0
+        if output:
+            stdout.write(output)
+            stdout.flush()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is not None:
+            return self.returncode
+        self.clock.advance(timeout or 0)
+        self.waited_seconds += timeout or 0
+        raise subprocess.TimeoutExpired("synthetic simctl", timeout)
+
+
+class FakeSimctlFactory:
+    def __init__(
+        self,
+        clock,
+        fail_phase=None,
+        hang_phase=None,
+        ignore_term=False,
+        post_state=None,
+        oversized_phase=None,
+    ):
+        self.clock = clock
+        self.fail_phase = fail_phase
+        self.hang_phase = hang_phase
+        self.ignore_term = ignore_term
+        self.post_state = post_state or simulator_inventory("Booted")
+        self.oversized_phase = oversized_phase
+        self.bootstatus_succeeded = False
+        self.device_listing_count = 0
+        self.calls = []
+        self.processes = []
+        self.signals = []
+
+    def _phase(self, argv):
+        arguments = argv[2:]
+        if arguments[0] == "boot":
+            return "boot"
+        if arguments[0] == "bootstatus":
+            return "bootstatus"
+        if arguments[:3] == ["list", "devices", "available"]:
+            self.device_listing_count += 1
+            return (
+                "post_state"
+                if self.bootstatus_succeeded and self.device_listing_count == 1
+                else "failure_devices"
+            )
+        if arguments[:2] == ["list", "runtimes"]:
+            return "failure_runtimes"
+        raise AssertionError(f"unapproved synthetic command: {argv}")
+
+    def __call__(self, argv, stdout, stderr, start_new_session, shell):
+        self.assertion = (start_new_session, shell)
+        self.calls.append(self._phase(argv))
+        phase = self.calls[-1]
+        exit_code = 1 if phase == self.fail_phase else 0
+        hangs = phase == self.hang_phase
+        if phase == "bootstatus":
+            self.bootstatus_succeeded = exit_code == 0 and not hangs
+        if phase in ("post_state", "failure_devices"):
+            inventory = self.post_state if phase == "post_state" else simulator_inventory("Booted")
+            output = json.dumps({"devices": inventory["devices"]}).encode()
+        elif phase == "failure_runtimes":
+            inventory = simulator_inventory("Booted")
+            output = json.dumps({"runtimes": inventory["runtimes"]}).encode()
+        else:
+            output = b""
+        if phase == self.oversized_phase:
+            output = b"x" * 128
+        process = FakeProcess(
+            1000 + len(self.processes),
+            self.clock,
+            exit_code,
+            output,
+            hangs,
+            stdout,
+        )
+        self.processes.append(process)
+        return process
+
+    def kill_group(self, pid, signum):
+        if signum == 0:
+            process = next(process for process in self.processes if process.pid == pid)
+            if process.returncode is not None:
+                raise ProcessLookupError(pid)
+            return
+        self.signals.append(signum)
+        process = next(process for process in self.processes if process.pid == pid)
+        if signum == signal.SIGTERM and self.ignore_term:
+            return
+        process.returncode = -signum
+
+
+class SimulatorSupervisionTests(unittest.TestCase):
+    def run_admission(self, root, factory, state="Shutdown", cancellation=lambda: None):
+        log_dir = root / "logs"
+        log_dir.mkdir()
+        (log_dir / "simctl-runtimes.log").write_text(
+            json.dumps({"runtimes": simulator_inventory("Shutdown")["runtimes"]}),
+            encoding="utf-8",
+        )
+        output_path = root / "metadata" / "admission.json"
+        output_path.parent.mkdir()
+        return evidence._run_simulator_admission(
+            selected_simulator(state),
+            log_dir,
+            output_path,
+            process_factory=factory,
+            monotonic=factory.clock.monotonic,
+            utc_now=factory.clock.utc_now,
+            kill_group=factory.kill_group,
+            cancellation=cancellation,
+        )
+
+    def test_shutdown_device_runs_fixed_bounded_boot_sequence_and_records_readiness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock())
+            output = root / "github-output"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                record = self.run_admission(root, factory)
+
+            self.assertEqual(record["status"], "ready")
+            self.assertTrue(record["boot_attempted"])
+            self.assertEqual(factory.calls, ["boot", "bootstatus", "post_state"])
+            self.assertEqual(factory.assertion, (True, False))
+            self.assertEqual(output.read_text(encoding="utf-8"), "simulator_boot_attempted=true\n")
+            self.assertEqual(
+                json.loads((root / "logs" / "simulator-admission.log").read_text(encoding="utf-8")),
+                record,
+            )
+            after = json.loads((root / "logs" / "simctl-devices-after.log").read_text(encoding="utf-8"))
+            self.assertEqual(
+                after["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-0"][0]["state"],
+                "Booted",
+            )
+            self.assertTrue(record["phases"]["bootstatus"]["exit_code"] == 0)
+
+    def test_already_booted_device_skips_boot_but_still_proves_bootstatus_and_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock())
+            output = root / "github-output"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                record = self.run_admission(root, factory, "Booted")
+
+            self.assertEqual(record["status"], "ready")
+            self.assertTrue(record["already_booted"])
+            self.assertFalse(record["boot_attempted"])
+            self.assertEqual(factory.calls, ["bootstatus", "post_state"])
+            self.assertFalse(output.exists())
+            self.assertEqual(record["phases"]["boot"]["reason"], "already_booted")
+
+    def test_boot_and_bootstatus_failures_never_advance_to_later_phases(self):
+        for failed_phase, expected_calls in (
+            ("boot", ["boot", "failure_devices", "failure_runtimes"]),
+            ("bootstatus", ["boot", "bootstatus", "failure_devices", "failure_runtimes"]),
+        ):
+            with tempfile.TemporaryDirectory() as temporary, self.subTest(phase=failed_phase):
+                root = Path(temporary)
+                factory = FakeSimctlFactory(FakeClock(), fail_phase=failed_phase)
+                record = self.run_admission(root, factory)
+                self.assertEqual(record["status"], "failed")
+                self.assertEqual(factory.calls, expected_calls)
+                self.assertNotEqual(record["status"], "ready")
+
+    def test_hangs_in_boot_bootstatus_and_post_state_are_bounded(self):
+        timeout_values = {
+            "ADMISSION_BUDGET_SECONDS": 10,
+            "BOOT_TIMEOUT_SECONDS": 0.2,
+            "BOOTSTATUS_TIMEOUT_SECONDS": 0.2,
+            "POST_STATE_TIMEOUT_SECONDS": 0.2,
+            "DIAGNOSTIC_TIMEOUT_SECONDS": 0.2,
+            "TERMINATE_GRACE_SECONDS": 0.2,
+            "KILL_REAP_SECONDS": 0.2,
+            "PROCESS_POLL_SECONDS": 0.1,
+        }
+        for phase in ("boot", "bootstatus", "post_state"):
+            with tempfile.TemporaryDirectory() as temporary, self.subTest(phase=phase):
+                root = Path(temporary)
+                factory = FakeSimctlFactory(FakeClock(), hang_phase=phase)
+                with mock.patch.multiple(evidence, **timeout_values):
+                    record = self.run_admission(root, factory)
+                self.assertEqual(record["status"], "timed_out")
+                self.assertEqual(record["phases"][phase]["status"], "timed_out")
+                self.assertTrue(record["phases"][phase]["termination"]["term_sent"])
+                self.assertNotEqual(record["status"], "ready")
+                if phase == "boot":
+                    self.assertNotIn("bootstatus", factory.calls)
+                if phase == "bootstatus":
+                    self.assertNotIn("post_state", factory.calls)
+
+    def test_timeout_escalates_term_to_kill_and_reaps_owned_process_group(self):
+        timeout_values = {
+            "ADMISSION_BUDGET_SECONDS": 10,
+            "BOOT_TIMEOUT_SECONDS": 0.2,
+            "DIAGNOSTIC_TIMEOUT_SECONDS": 0.2,
+            "TERMINATE_GRACE_SECONDS": 0.2,
+            "KILL_REAP_SECONDS": 0.2,
+            "PROCESS_POLL_SECONDS": 0.1,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            factory = FakeSimctlFactory(FakeClock(), hang_phase="boot", ignore_term=True)
+            with mock.patch.multiple(evidence, **timeout_values):
+                record = self.run_admission(Path(temporary), factory)
+            termination = record["phases"]["boot"]["termination"]
+            self.assertEqual(record["status"], "timed_out")
+            self.assertTrue(termination["term_sent"])
+            self.assertTrue(termination["kill_sent"])
+            self.assertTrue(termination["reaped"])
+            self.assertEqual(factory.signals[:2], [signal.SIGTERM, evidence.SIGKILL])
+
+    def test_signal_cancellation_stops_gradle_authorizing_phases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock(), hang_phase="boot")
+            observations = 0
+
+            def cancellation():
+                nonlocal observations
+                observations += 1
+                return "received SIGTERM" if observations >= 2 else None
+
+            record = self.run_admission(root, factory, cancellation=cancellation)
+            self.assertEqual(record["status"], "cancelled")
+            self.assertEqual(record["phases"]["boot"]["status"], "cancelled")
+            self.assertEqual(factory.calls, ["boot"])
+            self.assertEqual(factory.signals, [signal.SIGTERM])
+            self.assertNotEqual(record["status"], "ready")
+
+    def test_oversized_admission_output_stops_owned_process_and_fails_closed(self):
+        timeout_values = {
+            "ADMISSION_BUDGET_SECONDS": 10,
+            "BOOT_TIMEOUT_SECONDS": 1,
+            "DIAGNOSTIC_TIMEOUT_SECONDS": 0.2,
+            "TERMINATE_GRACE_SECONDS": 0.2,
+            "KILL_REAP_SECONDS": 0.2,
+            "PROCESS_POLL_SECONDS": 0.1,
+            "MAX_ADMISSION_LOG_BYTES": 4,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            factory = FakeSimctlFactory(
+                FakeClock(),
+                hang_phase="boot",
+                oversized_phase="boot",
+            )
+            with mock.patch.multiple(evidence, **timeout_values):
+                record = self.run_admission(Path(temporary), factory)
+            self.assertEqual(record["status"], "failed")
+            self.assertIn("log limit exceeded", record["phases"]["boot"]["reason"])
+            self.assertTrue(record["phases"]["boot"]["termination"]["term_sent"])
+            self.assertNotIn("bootstatus", factory.calls)
+
+    def test_failure_diagnostics_are_independent_bounded_best_effort_phases(self):
+        timeout_values = {
+            "ADMISSION_BUDGET_SECONDS": 10,
+            "DIAGNOSTIC_TIMEOUT_SECONDS": 0.2,
+            "TERMINATE_GRACE_SECONDS": 0.2,
+            "KILL_REAP_SECONDS": 0.2,
+            "PROCESS_POLL_SECONDS": 0.1,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            factory = FakeSimctlFactory(
+                FakeClock(),
+                fail_phase="boot",
+                hang_phase="failure_devices",
+            )
+            with mock.patch.multiple(evidence, **timeout_values):
+                record = self.run_admission(Path(temporary), factory)
+            self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["phases"]["failure_devices"]["status"], "timed_out")
+            self.assertEqual(record["phases"]["failure_runtimes"]["status"], "success")
+            self.assertEqual(
+                factory.calls,
+                ["boot", "failure_devices", "failure_runtimes"],
+            )
+
+    def test_wrong_initial_state_and_wrong_post_state_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock())
+            record = self.run_admission(root, factory, state="Creating")
+            self.assertEqual(record["status"], "failed")
+            self.assertNotIn("boot", factory.calls)
+
+        wrong_runtime = simulator_inventory("Booted")
+        wrong_runtime["devices"] = {
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-1": list(
+                wrong_runtime["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-0"]
+            )
+        }
+        invalid_post_states = (
+            simulator_inventory("Shutdown"),
+            simulator_inventory("Booted", udid="00000000-0000-0000-0000-000000000002"),
+            wrong_runtime,
+        )
+        for post_state in invalid_post_states:
+            with tempfile.TemporaryDirectory() as temporary, self.subTest(post_state=post_state):
+                root = Path(temporary)
+                factory = FakeSimctlFactory(FakeClock(), post_state=post_state)
+                record = self.run_admission(root, factory)
+                self.assertEqual(record["status"], "failed")
+                self.assertEqual(record["phases"]["post_state"]["status"], "failed")
+                self.assertNotEqual(record["status"], "ready")
+
+    def test_posix_parent_child_group_termination(self):
+        if sys.platform != "darwin":
+            self.skipTest("POSIX process-group test requires macOS and is not proved on Windows")
+        child_code = (
+            "import signal,sys;"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+            "print('child-ready',flush=True);"
+            "sys.stdin.read()"
+        )
+        parent_code = (
+            "import signal,subprocess,sys\n"
+            f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\n"
+            "ready=child.stdout.readline().strip()\n"
+            "print(f'ready:{child.pid}:{ready}',flush=True)\n"
+            "def stop(*_):\n"
+            "    print('parent-terminated',flush=True)\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM,stop)\n"
+            "sys.stdin.read()\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", parent_code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        ready = process.stdout.readline()
+        self.assertIn("ready:", ready)
+        child_pid = int(ready.split(":")[1])
+        self.assertTrue(
+            evidence._terminate_owned_process(
+                process,
+                time.monotonic,
+                os.killpg,
+                time.monotonic() + 15,
+            )["reaped"]
+        )
+        output = process.stdout.read()
+        self.assertIn("parent-terminated", output)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 class SimulatorAdmissionTests(unittest.TestCase):
@@ -403,6 +865,73 @@ class PayloadVerificationTests(unittest.TestCase):
             with self.assertRaises(evidence.EvidenceError):
                 evidence._verify_directory(root)
 
+    def test_already_booted_simulator_has_explicit_valid_readiness_evidence(self):
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name) / "payload"
+        root.mkdir()
+        with temporary:
+            make_complete_payload(root, expected_xml())
+            environment_path = root / "environment.json"
+            environment = json.loads(environment_path.read_text(encoding="utf-8"))
+            environment["simulator"]["state_before_boot"] = "Booted"
+            environment["admission"] = admission_record("Booted")
+            environment_path.write_text(json.dumps(environment), encoding="utf-8")
+            (root / "logs" / "simulator-admission.log").write_text(
+                json.dumps(environment["admission"], sort_keys=True),
+                encoding="utf-8",
+            )
+            devices_path = root / "logs" / "simctl-devices.log"
+            devices = json.loads(devices_path.read_text(encoding="utf-8"))
+            devices["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-0"][0]["state"] = "Booted"
+            devices_path.write_text(json.dumps(devices), encoding="utf-8")
+            reseal_payload(root)
+            self.assertTrue(evidence._verify_directory(root)["passed"])
+
+    def test_readiness_metadata_and_post_state_are_mandatory_and_recomputed(self):
+        for mode in (
+            "missing_record",
+            "incomplete",
+            "missing_bootstatus",
+            "over_budget",
+            "wrong_udid",
+            "not_booted_after_admission",
+            "contradictory_already_booted",
+        ):
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(mode=mode):
+                make_complete_payload(root, expected_xml())
+                admission_path = root / "logs" / "simulator-admission.log"
+                environment_path = root / "environment.json"
+                environment = json.loads(environment_path.read_text(encoding="utf-8"))
+                if mode == "missing_record":
+                    admission_path.unlink()
+                else:
+                    admission = json.loads(admission_path.read_text(encoding="utf-8"))
+                    if mode == "incomplete":
+                        admission["status"] = "admission_incomplete"
+                        environment["status"] = "admission_incomplete"
+                    elif mode == "missing_bootstatus":
+                        admission["phases"]["bootstatus"]["status"] = "not_attempted"
+                    elif mode == "over_budget":
+                        admission["elapsed_seconds"] = evidence.ADMISSION_BUDGET_SECONDS + 1
+                    elif mode == "wrong_udid":
+                        admission["udid"] = "00000000-0000-0000-0000-000000000002"
+                    elif mode == "not_booted_after_admission":
+                        devices_path = root / "logs" / "simctl-devices-after.log"
+                        devices = json.loads(devices_path.read_text(encoding="utf-8"))
+                        devices["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-0"][0]["state"] = "Shutdown"
+                        devices_path.write_text(json.dumps(devices), encoding="utf-8")
+                    elif mode == "contradictory_already_booted":
+                        admission["already_booted"] = True
+                    admission_path.write_text(json.dumps(admission, sort_keys=True), encoding="utf-8")
+                    environment["admission"] = admission
+                environment_path.write_text(json.dumps(environment), encoding="utf-8")
+                reseal_payload(root)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
     def test_missing_extra_traversal_and_symlink_payload_files_fail(self):
         for mode in ("missing", "extra", "traversal", "symlink"):
             temporary = tempfile.TemporaryDirectory()
@@ -549,10 +1078,10 @@ class PayloadVerificationTests(unittest.TestCase):
             (logs / "test-binary-build.log").write_text(binary_build(), encoding="utf-8")
             with temporary, self.subTest(mode=mode):
                 if mode == "valid":
-                    evidence._verify_binary_evidence(logs, {"schema_version": 2, "test_binary": identity}, source)
+                    evidence._verify_binary_evidence(logs, {"schema_version": 3, "test_binary": identity}, source)
                 else:
                     with self.assertRaises(evidence.EvidenceError):
-                        evidence._verify_binary_evidence(logs, {"schema_version": 2, "test_binary": identity}, source)
+                        evidence._verify_binary_evidence(logs, {"schema_version": 3, "test_binary": identity}, source)
 
     def test_binary_metadata_must_match_raw_identity_log(self):
         temporary = tempfile.TemporaryDirectory()
@@ -639,6 +1168,154 @@ class PayloadVerificationTests(unittest.TestCase):
             self.assertIn("validation_passed=false", github_output.read_text(encoding="utf-8"))
             with self.assertRaises(evidence.EvidenceError):
                 evidence._verify_directory(output)
+
+
+class WorkflowBinaryInvocationTests(unittest.TestCase):
+    def test_binary_step_uses_sibling_ci_helper_and_propagates_verifier_failures(self):
+        workflow_path = Path(__file__).resolve().parent.parent / "workflows" / "apple-sdk-exact-head.yml"
+        workflow_lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        step_name = "      - name: Prove SDK test executable architecture and platform"
+        step_starts = [index for index, line in enumerate(workflow_lines) if line == step_name]
+        self.assertEqual(len(step_starts), 1)
+        step_start = step_starts[0]
+        step_end = next(
+            (
+                index
+                for index in range(step_start + 1, len(workflow_lines))
+                if workflow_lines[index].startswith("      - name: ")
+            ),
+            len(workflow_lines),
+        )
+        step_lines = workflow_lines[step_start:step_end]
+        working_directories = [
+            line.removeprefix("        working-directory: ")
+            for line in step_lines
+            if line.startswith("        working-directory: ")
+        ]
+        self.assertEqual(working_directories, ["source"])
+
+        command_starts = [
+            index
+            for index, line in enumerate(step_lines)
+            if line.startswith("          python3 -B ") and " verify-binary " in line
+        ]
+        self.assertEqual(len(command_starts), 1)
+        command_lines = [step_lines[command_starts[0]][10:]]
+        while command_lines[-1].endswith("\\"):
+            next_line = step_lines[command_starts[0] + len(command_lines)]
+            self.assertTrue(next_line.startswith("            "))
+            command_lines.append(next_line[12:])
+        workflow_command = "\n".join(command_lines)
+        helper_reference = '"$GITHUB_WORKSPACE/ci/.github/scripts/apple_sdk_evidence.py"'
+        self.assertEqual(workflow_command.count(helper_reference), 1)
+        self.assertIn('--source-root "$PWD"', workflow_command)
+
+        if os.name == "nt":
+            bash = Path("C:/Program Files/Git/bin/bash.exe")
+        else:
+            bash = Path("/bin/bash")
+        self.assertTrue(bash.is_file(), f"required Bash executable is unavailable: {bash}")
+        interpreter = shlex.quote(sys.executable.replace("\\", "/"))
+        executable_command = workflow_command.replace("python3 -B", f"{interpreter} -B", 1)
+
+        def run_command(command, source, workspace, evidence_root):
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "EVIDENCE_SOURCE": str(evidence_root),
+                }
+            )
+            return subprocess.run(
+                [str(bash), "-e", "-u", "-o", "pipefail", "-c", command],
+                cwd=source,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="apple workflow invocation ") as temporary:
+            workspace = Path(temporary) / "workspace with spaces"
+            ci = workspace / "ci"
+            source = workspace / "source"
+            base_evidence = workspace / "base evidence with spaces"
+            ci_helper = ci / ".github" / "scripts" / "apple_sdk_evidence.py"
+            ci_helper.parent.mkdir(parents=True)
+            source.mkdir(parents=True)
+            shutil.copyfile(Path(evidence.__file__), ci_helper)
+            self.assertFalse((source / "ci").exists())
+            self.assertIn(" ", str(workspace))
+
+            binary = source / evidence.TEST_BINARY_PATH
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(TEST_BINARY)
+            binary.chmod(0o755)
+            base_evidence.mkdir()
+            make_complete_payload(base_evidence, expected_xml())
+
+            valid = run_command(executable_command, source, workspace, base_evidence)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+
+            old_relative_command = executable_command.replace(
+                helper_reference, "ci/.github/scripts/apple_sdk_evidence.py"
+            )
+            old_relative = run_command(old_relative_command, source, workspace, base_evidence)
+            self.assertNotEqual(old_relative.returncode, 0)
+
+            cases = (
+                "wrong_source_root",
+                "missing_binary",
+                "mutated_binary",
+                "invalid_path",
+                "wrong_hash",
+                "wrong_platform",
+                "wrong_architecture",
+            )
+            for case in cases:
+                evidence_root = workspace / f"evidence {case}"
+                shutil.copytree(base_evidence, evidence_root)
+                binary.write_bytes(TEST_BINARY)
+                binary.chmod(0o755)
+                command = executable_command
+                if case == "wrong_source_root":
+                    command = command.replace(
+                        '--source-root "$PWD"', '--source-root "$PWD/not-source"', 1
+                    )
+                elif case == "missing_binary":
+                    binary.unlink()
+                elif case == "mutated_binary":
+                    binary.write_bytes(b"not the approved binary fixture")
+                elif case in ("invalid_path", "wrong_hash"):
+                    identity_path = evidence_root / "logs" / "test-binary-identity.log"
+                    environment_path = evidence_root / "environment.json"
+                    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+                    environment = json.loads(environment_path.read_text(encoding="utf-8"))
+                    if case == "invalid_path":
+                        identity["path"] = "../test.kexe"
+                    else:
+                        identity["sha256"] = "0" * 64
+                    environment["test_binary"] = identity
+                    identity_path.write_text(json.dumps(identity), encoding="utf-8")
+                    environment_path.write_text(json.dumps(environment), encoding="utf-8")
+                elif case == "wrong_platform":
+                    build_path = evidence_root / "logs" / "test-binary-build.log"
+                    build_path.write_text(
+                        build_path.read_text(encoding="utf-8").replace(
+                            "platform IOSSIMULATOR", "platform IOS"
+                        ),
+                        encoding="utf-8",
+                    )
+                elif case == "wrong_architecture":
+                    (evidence_root / "logs" / "test-binary-archs.log").write_text(
+                        "x86_64\n", encoding="utf-8"
+                    )
+
+                with self.subTest(case=case):
+                    result = run_command(command, source, workspace, evidence_root)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("evidence validation failed:", result.stderr)
 
 
 if __name__ == "__main__":
