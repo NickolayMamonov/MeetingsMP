@@ -647,13 +647,12 @@ class SimulatorSupervisionTests(unittest.TestCase):
         self.assertIn("ready:", ready)
         child_pid = int(ready.split(":")[1])
         self.assertTrue(
-            evidence._terminate_owned_process(
-                process,
-                time.monotonic,
-                os.killpg,
-                time.monotonic() + 15,
-            )["reaped"]
+            (termination := evidence._terminate_owned_process(
+                process, time.monotonic, os.killpg, time.monotonic() + 15
+            ))["group_gone"]
         )
+        self.assertTrue(termination["kill_sent"])
+        self.assertTrue(termination["reaped"])
         output = process.stdout.read()
         self.assertIn("parent-terminated", output)
         with self.assertRaises(ProcessLookupError):
@@ -813,6 +812,14 @@ class XmlEvidenceTests(unittest.TestCase):
             temporary, root = report_tree(text)
             with temporary, self.subTest(prefix=text[:30]), self.assertRaises(evidence.EvidenceError):
                 evidence._parse_xml(root)
+
+        temporary, root = report_tree(expected_xml())
+        xml_path = next((root / "xml").glob("TEST-*.xml"))
+        xml_path.write_bytes(
+            ('<!DOCTYPE testsuite><' + expected_xml()[1:]).encode("utf-16")
+        )
+        with temporary, self.assertRaises(evidence.EvidenceError):
+            evidence._parse_xml(root)
 
     def test_enforces_total_xml_bytes_and_testcase_count_limits(self):
         temporary, root = report_tree(expected_xml())

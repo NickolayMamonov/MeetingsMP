@@ -253,6 +253,7 @@ def _terminate_owned_process(
         "term_sent": False,
         "kill_sent": False,
         "reaped": False,
+        "group_gone": False,
         "errors": [],
     }
     try:
@@ -265,24 +266,33 @@ def _terminate_owned_process(
     term_deadline = min(monotonic() + TERMINATE_GRACE_SECONDS, total_deadline)
     leader_reaped = _wait_for_owned_process(process, term_deadline, monotonic)
 
-    try:
-        kill_group(process.pid, 0)
-    except ProcessLookupError:
-        pass
-    except OSError as error:
-        termination["errors"].append(f"process-group check failed: {error}")
-    else:
-        try:
-            kill_group(process.pid, SIGKILL)
-            termination["kill_sent"] = True
-        except ProcessLookupError:
-            pass
-        except OSError as error:
-            termination["errors"].append(f"SIGKILL failed: {error}")
     kill_deadline = min(monotonic() + KILL_REAP_SECONDS, total_deadline)
-    termination["reaped"] = leader_reaped or _wait_for_owned_process(
-        process, kill_deadline, monotonic
-    )
+    while True:
+        try:
+            kill_group(process.pid, 0)
+        except ProcessLookupError:
+            termination["group_gone"] = True
+            break
+        except OSError as error:
+            termination["errors"].append(f"process-group check failed: {error}")
+            break
+        if not termination["kill_sent"]:
+            try:
+                kill_group(process.pid, SIGKILL)
+                termination["kill_sent"] = True
+            except ProcessLookupError:
+                termination["group_gone"] = True
+                break
+            except OSError as error:
+                termination["errors"].append(f"SIGKILL failed: {error}")
+                break
+        if monotonic() >= kill_deadline:
+            break
+        try:
+            process.wait(timeout=min(PROCESS_POLL_SECONDS, kill_deadline - monotonic()))
+        except (subprocess.TimeoutExpired, ChildProcessError):
+            pass
+    termination["reaped"] = leader_reaped or process.poll() is not None
     return termination
 
 
@@ -1091,10 +1101,14 @@ def _parse_xml(root: Path) -> dict[str, object]:
         if path.stat().st_size > MAX_XML_FILE_BYTES:
             raise EvidenceError(f"XML size limit exceeded: {path.name}")
         data = path.read_bytes()
-        if re.search(rb"<!\s*(DOCTYPE|ENTITY)\b", data, re.IGNORECASE):
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise EvidenceError(f"JUnit XML must use UTF-8: {path.name}") from error
+        if re.search(r"<!\s*(DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
             raise EvidenceError(f"DTD/entity declarations are forbidden: {path.name}")
         try:
-            document = ET.fromstring(data)
+            document = ET.fromstring(text)
         except ET.ParseError as error:
             raise EvidenceError(f"malformed XML: {path.name}") from error
         if document.tag != "testsuite":
