@@ -619,10 +619,10 @@ class SimulatorSupervisionTests(unittest.TestCase):
         if sys.platform != "darwin":
             self.skipTest("POSIX process-group test requires macOS and is not proved on Windows")
         child_code = (
-            "import signal,sys;"
+            "import signal,threading;"
             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
             "print('child-ready',flush=True);"
-            "sys.stdin.read()"
+            "threading.Event().wait()"
         )
         parent_code = (
             "import signal,subprocess,sys\n"
