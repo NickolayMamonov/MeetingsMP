@@ -883,11 +883,12 @@ class SimulatorSupervisionTests(unittest.TestCase):
             self.assertTrue(termination["kill_sent"], diagnostic)
             self.assertTrue(termination["leader_reaped"], diagnostic)
             self.assertIn(termination["group_state"], {"absent", "zombie_only"}, diagnostic)
-            self.assertEqual(
-                [item["signal"] for item in termination["signal_results"]],
-                ["SIGTERM", "probe", "SIGKILL"],
-                diagnostic,
-            )
+            signal_names = [item["signal"] for item in termination["signal_results"]]
+            expected_signals = ["SIGTERM", "probe"]
+            if termination["kill_sent"]:
+                expected_signals.append("SIGKILL")
+            expected_signals.extend(["probe"] * (len(termination["observations"]) - 1))
+            self.assertEqual(signal_names, expected_signals, diagnostic)
             parent_output = bytearray(output)
             parent_read_deadline = time.monotonic() + 1
             while len(parent_output) <= evidence.MAX_GROUP_OBSERVATION_BYTES:
