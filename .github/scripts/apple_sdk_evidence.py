@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
-import subprocess
+import select
 import shutil
+import subprocess
 import signal
 import sys
 import tempfile
@@ -39,6 +41,11 @@ SHUTDOWN_TIMEOUT_SECONDS = 30
 TERMINATE_GRACE_SECONDS = 5
 KILL_REAP_SECONDS = 5
 PROCESS_POLL_SECONDS = 0.1
+GROUP_OBSERVATION_TIMEOUT_SECONDS = 1
+MAX_GROUP_OBSERVATION_BYTES = 64 * 1024
+MAX_GROUP_MEMBERS = 128
+MAX_GROUP_OBSERVATIONS = 3
+LIVE_PROCESS_STATES = frozenset({"R", "S", "I", "T", "U"})
 ADMISSION_PHASE_NAMES = (
     "boot",
     "bootstatus",
@@ -243,56 +250,256 @@ def _wait_for_owned_process(
     return process.poll() is not None
 
 
+def _ps_group_snapshot(
+    pgid: int,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> dict[str, object]:
+    argv = ["/bin/ps", "-g", str(pgid), "-o", "pid=,ppid=,pgid=,stat="]
+    started = monotonic()
+    timeout = min(GROUP_OBSERVATION_TIMEOUT_SECONDS, max(0.0, deadline - started))
+    result: dict[str, object] = {
+        "argv": argv,
+        "exit_code": None,
+        "errno": None,
+        "elapsed_seconds": 0.0,
+        "rows": [],
+        "stdout_bytes": 0,
+        "stderr": "",
+        "status": "unknown",
+    }
+    if timeout <= 0:
+        result["reason"] = "observation deadline expired"
+        return result
+
+    process: subprocess.Popen[bytes] | None = None
+    streams: dict[int, tuple[object, str]] = {}
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+        )
+        assert process.stdout is not None and process.stderr is not None
+        streams = {
+            process.stdout.fileno(): (process.stdout, "stdout"),
+            process.stderr.fileno(): (process.stderr, "stderr"),
+        }
+        while streams:
+            remaining = min(started + timeout - monotonic(), deadline - monotonic())
+            if remaining <= 0:
+                result["reason"] = "observation timed out"
+                break
+            readable, _, _ = select.select(list(streams), [], [], remaining)
+            if not readable:
+                result["reason"] = "observation timed out"
+                break
+            for fd in readable:
+                stream, name = streams[fd]
+                total_bytes = sum(len(data) for data in buffers.values())
+                chunk = os.read(fd, min(4096, MAX_GROUP_OBSERVATION_BYTES + 1 - total_bytes))
+                if not chunk:
+                    stream.close()
+                    del streams[fd]
+                    continue
+                buffers[name].extend(chunk)
+                total_bytes += len(chunk)
+                result["stdout_bytes"] = len(buffers["stdout"])
+                if total_bytes > MAX_GROUP_OBSERVATION_BYTES:
+                    result["reason"] = "observation output exceeded 64 KiB"
+                    break
+            if result.get("reason"):
+                break
+        if result.get("reason"):
+            process.kill()
+        try:
+            wait_timeout = max(0.0, min(0.1, deadline - monotonic()))
+            result["exit_code"] = process.wait(timeout=wait_timeout)
+        except subprocess.TimeoutExpired:
+            result["reason"] = result.get("reason", "observation process did not exit")
+            process.kill()
+            try:
+                process.wait(timeout=max(0.0, min(0.1, deadline - monotonic())))
+            except subprocess.TimeoutExpired:
+                result["reason"] = "observation process cleanup timed out"
+        stdout_data = bytes(buffers["stdout"])
+        stderr_data = bytes(buffers["stderr"])
+        result["stdout_bytes"] = len(stdout_data)
+        result["stderr"] = stderr_data.decode("utf-8", errors="replace")[:512]
+        if len(stdout_data) + len(stderr_data) > MAX_GROUP_OBSERVATION_BYTES:
+            result["reason"] = "observation output exceeded 64 KiB"
+        elif not result.get("reason"):
+            rows = []
+            text = stdout_data.decode("ascii", errors="strict")
+            for line in text.splitlines():
+                fields = line.split()
+                if len(fields) != 4 or not all(field.isdecimal() for field in fields[:3]):
+                    result["reason"] = "malformed process-group row"
+                    break
+                pid, ppid, row_pgid = map(int, fields[:3])
+                state = fields[3]
+                if pid <= 0 or ppid < 0 or row_pgid != pgid or not state:
+                    result["reason"] = "process-group row identity is invalid"
+                    break
+                if len(rows) >= MAX_GROUP_MEMBERS:
+                    result["reason"] = "process-group row limit exceeded"
+                    break
+                rows.append({"pid": pid, "ppid": ppid, "pgid": row_pgid, "state": state})
+            result["rows"] = rows
+            if (
+                not result.get("reason")
+                and not stderr_data
+                and (
+                    result["exit_code"] == 0
+                    or (result["exit_code"] == 1 and not rows)
+                )
+            ):
+                result["status"] = "valid"
+        return result
+    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, OSError):
+            result["errno"] = error.errno
+        result["reason"] = f"process-group observation failed: {type(error).__name__}"
+        return result
+    finally:
+        if process is not None:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        result["elapsed_seconds"] = max(0.0, monotonic() - started)
+
+
+def _group_state(pgid: int, signal_errno: int | None, snapshot: dict[str, object]) -> str:
+    if snapshot.get("status") != "valid":
+        return "unknown"
+    rows = snapshot.get("rows")
+    if not isinstance(rows, list):
+        return "unknown"
+    if not rows:
+        return "absent" if signal_errno == errno.ESRCH else "unknown"
+    if len(rows) > MAX_GROUP_MEMBERS:
+        return "unknown"
+    states = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return "unknown"
+        state = row.get("state")
+        pid = row.get("pid")
+        ppid = row.get("ppid")
+        row_pgid = row.get("pgid")
+        if (
+            not isinstance(state, str)
+            or not state
+            or not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or pid <= 0
+            or not isinstance(ppid, int)
+            or isinstance(ppid, bool)
+            or ppid < 0
+            or not isinstance(row_pgid, int)
+            or isinstance(row_pgid, bool)
+            or row_pgid != pgid
+        ):
+            return "unknown"
+        states.append(state[0])
+    if all(state == "Z" for state in states):
+        return "zombie_only"
+    if all(state in LIVE_PROCESS_STATES | {"Z"} for state in states):
+        return "live"
+    return "unknown"
+
+
 def _terminate_owned_process(
     process: subprocess.Popen[bytes],
     monotonic: Callable[[], float],
     kill_group: Callable[[int, int], None],
     total_deadline: float,
+    observe_group: Callable[[int, float, Callable[[], float]], dict[str, object]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
+    started = monotonic()
     termination: dict[str, object] = {
         "term_sent": False,
         "kill_sent": False,
         "reaped": False,
         "group_gone": False,
+        "group_state": "unknown",
+        "members": [],
+        "observations": [],
         "errors": [],
+        "leader_returncode": None,
+        "leader_reaped": False,
     }
-    try:
-        kill_group(process.pid, signal.SIGTERM)
-        termination["term_sent"] = True
-    except ProcessLookupError:
-        pass
-    except OSError as error:
-        termination["errors"].append(f"SIGTERM failed: {error}")
+    signal_errno: int | None = None
+    termination["signal_results"] = []
+
+    def signal_group(signum: int, name: str) -> int | None:
+        try:
+            kill_group(process.pid, signum)
+            termination["signal_results"].append({"signal": name, "errno": None})
+            return None
+        except OSError as error:
+            termination["signal_results"].append({"signal": name, "errno": error.errno})
+            if error.errno != errno.ESRCH:
+                termination["errors"].append(f"{name} failed: errno={error.errno}")
+            return error.errno
+
+    def observe() -> tuple[str, dict[str, object]]:
+        nonlocal signal_errno
+        signal_errno = signal_group(0, "probe")
+        observer = observe_group or _ps_group_snapshot
+        snapshot_record = observer(process.pid, min(kill_deadline, total_deadline), monotonic)
+        snapshot_record["probe_errno"] = signal_errno
+        termination["observations"].append(snapshot_record)
+        return _group_state(process.pid, signal_errno, snapshot_record), snapshot_record
+
+    signal_errno = signal_group(signal.SIGTERM, "SIGTERM")
+    termination["term_sent"] = signal_errno is None
     term_deadline = min(monotonic() + TERMINATE_GRACE_SECONDS, total_deadline)
     leader_reaped = _wait_for_owned_process(process, term_deadline, monotonic)
+    if leader_reaped and monotonic() < term_deadline:
+        sleep(term_deadline - monotonic())
 
     kill_deadline = min(monotonic() + KILL_REAP_SECONDS, total_deadline)
-    while True:
-        try:
-            kill_group(process.pid, 0)
-        except ProcessLookupError:
-            termination["group_gone"] = True
-            break
-        except OSError as error:
-            termination["errors"].append(f"process-group check failed: {error}")
-            break
-        if not termination["kill_sent"]:
+    state, snapshot = observe()
+    termination["group_state"] = state
+    termination["members"] = snapshot.get("rows", [])
+    termination["group_gone"] = state == "absent"
+    if (
+        state not in {"absent", "zombie_only"}
+        and signal_errno != errno.ESRCH
+        and monotonic() < kill_deadline
+    ):
+        termination["kill_sent"] = signal_group(SIGKILL, "SIGKILL") is None
+
+    while (
+        state not in {"absent", "zombie_only"}
+        and len(termination["observations"]) < MAX_GROUP_OBSERVATIONS
+        and monotonic() < kill_deadline
+    ):
+        remaining = min(PROCESS_POLL_SECONDS, kill_deadline - monotonic())
+        if process.poll() is None:
             try:
-                kill_group(process.pid, SIGKILL)
-                termination["kill_sent"] = True
-            except ProcessLookupError:
-                termination["group_gone"] = True
-                break
-            except OSError as error:
-                termination["errors"].append(f"SIGKILL failed: {error}")
-                break
+                process.wait(timeout=remaining)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                pass
+        else:
+            sleep(remaining)
         if monotonic() >= kill_deadline:
             break
-        try:
-            process.wait(timeout=min(PROCESS_POLL_SECONDS, kill_deadline - monotonic()))
-        except (subprocess.TimeoutExpired, ChildProcessError):
-            pass
+        state, snapshot = observe()
+        termination["group_state"] = state
+        termination["members"] = snapshot.get("rows", [])
+        termination["group_gone"] = state == "absent"
     termination["reaped"] = leader_reaped or process.poll() is not None
+    termination["leader_reaped"] = termination["reaped"]
+    termination["leader_returncode"] = process.returncode
+    termination["cleanup_complete"] = (
+        termination["reaped"] and state in {"absent", "zombie_only"}
+    )
+    termination["elapsed_seconds"] = max(0.0, monotonic() - started)
     return termination
 
 

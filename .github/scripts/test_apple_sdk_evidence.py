@@ -1,7 +1,9 @@
+import errno
 import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import shutil
@@ -301,6 +303,22 @@ class FakeClock:
         self.value += seconds
 
 
+class FakeOwnedProcess:
+    def __init__(self, pid, clock, returncode=0):
+        self.pid = pid
+        self.clock = clock
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is not None:
+            return self.returncode
+        self.clock.advance(timeout or 0)
+        raise subprocess.TimeoutExpired("synthetic process", timeout)
+
+
 class FakeProcess:
     def __init__(self, pid, clock, exit_code, output, hangs, stdout):
         self.pid = pid
@@ -394,7 +412,7 @@ class FakeSimctlFactory:
         if signum == 0:
             process = next(process for process in self.processes if process.pid == pid)
             if process.returncode is not None:
-                raise ProcessLookupError(pid)
+                raise ProcessLookupError(errno.ESRCH, pid)
             return
         self.signals.append(signum)
         process = next(process for process in self.processes if process.pid == pid)
@@ -404,6 +422,153 @@ class FakeSimctlFactory:
 
 
 class SimulatorSupervisionTests(unittest.TestCase):
+    def terminate_fixture(self, rows, probe_errno, status="valid", returncode=0, reap_on_kill=True):
+        clock = FakeClock()
+        process = FakeOwnedProcess(4321, clock, returncode)
+        signals = []
+        snapshots = []
+
+        def kill_group(pid, signum):
+            self.assertEqual(pid, process.pid)
+            if signum == 0:
+                if probe_errno is not None:
+                    raise OSError(probe_errno, "synthetic probe result")
+                return
+            signals.append(signum)
+            if signum == evidence.SIGKILL and reap_on_kill:
+                process.returncode = -signum
+
+        def observer(pgid, deadline, monotonic):
+            self.assertEqual(pgid, process.pid)
+            snapshots.append(len(snapshots) + 1)
+            return {
+                "argv": ["/bin/ps", "-g", str(pgid), "-o", "pid=,ppid=,pgid=,stat="],
+                "exit_code": 0 if status == "valid" else None,
+                "errno": None,
+                "elapsed_seconds": 0.01,
+                "rows": rows,
+                "stdout_bytes": 0,
+                "stderr": "",
+                "status": status,
+            }
+
+        result = evidence._terminate_owned_process(
+            process,
+            clock.monotonic,
+            kill_group,
+            20,
+            observe_group=observer,
+            sleep=clock.advance,
+        )
+        return result, signals, snapshots, process
+
+    def test_group_absence_and_proven_zombies_are_the_only_completed_states(self):
+        cases = (
+            ([], errno.ESRCH, "absent"),
+            ([{"pid": 88, "ppid": 1, "pgid": 4321, "state": "Z"}], errno.EPERM, "zombie_only"),
+        )
+        for rows, probe_errno, expected_state in cases:
+            with self.subTest(state=expected_state):
+                result, signals, _, _ = self.terminate_fixture(rows, probe_errno)
+                self.assertTrue(result["reaped"])
+                self.assertTrue(result["cleanup_complete"])
+                self.assertEqual(result["group_state"], expected_state)
+                self.assertEqual(result["group_gone"], expected_state == "absent")
+                self.assertEqual(result["members"], rows)
+                self.assertEqual(result["signal_results"][1]["errno"], probe_errno)
+                self.assertNotIn(evidence.SIGKILL, signals)
+
+    def test_live_unknown_and_mixed_groups_never_complete(self):
+        cases = (
+            ([], errno.EPERM, "valid"),
+            ([{"pid": 88, "ppid": 1, "pgid": 4321, "state": "S"}], errno.EPERM, "valid"),
+            (
+                [
+                    {"pid": 88, "ppid": 1, "pgid": 4321, "state": "Z"},
+                    {"pid": 89, "ppid": 1, "pgid": 4321, "state": "S"},
+                ],
+                errno.EPERM,
+                "valid",
+            ),
+            ([{"pid": 88, "ppid": 1, "pgid": 4321, "state": "Z"}], errno.EPERM, "timeout"),
+        )
+        for rows, probe_errno, status in cases:
+            with self.subTest(rows=rows, status=status):
+                result, signals, snapshots, _ = self.terminate_fixture(rows, probe_errno, status)
+                self.assertFalse(result["cleanup_complete"])
+                self.assertNotEqual(result["group_state"], "absent")
+                self.assertEqual(result["group_gone"], False)
+                self.assertIn(evidence.SIGKILL, signals)
+                self.assertLessEqual(len(snapshots), evidence.MAX_GROUP_OBSERVATIONS)
+
+    def test_wrong_group_malformed_and_oversized_snapshot_rows_fail_closed(self):
+        for rows in (
+            [{"pid": 88, "ppid": 1, "pgid": 9999, "state": "Z"}],
+            [{"pid": 88, "ppid": 1, "pgid": 4321, "state": ""}],
+            [{"pid": 88, "ppid": 1, "pgid": 4321, "state": "X"}],
+            [{"pid": 0, "ppid": 1, "pgid": 4321, "state": "Z"}],
+        ):
+            with self.subTest(rows=rows):
+                result, _, _, _ = self.terminate_fixture(rows, errno.EPERM)
+                self.assertFalse(result["cleanup_complete"])
+                self.assertEqual(result["group_state"], "unknown")
+
+    def test_permission_malformed_oversized_and_timed_out_snapshots_are_unknown(self):
+        rows = [{"pid": 88, "ppid": 1, "pgid": 4321, "state": "Z"}]
+        for snapshot_status in ("permission", "malformed", "oversize", "timeout"):
+            with self.subTest(snapshot_status=snapshot_status):
+                result, _, _, _ = self.terminate_fixture(rows, errno.EPERM, snapshot_status)
+                self.assertFalse(result["cleanup_complete"])
+                self.assertEqual(result["group_state"], "unknown")
+
+    def test_leader_must_be_reaped_even_when_group_is_zombie_only(self):
+        rows = [{"pid": 88, "ppid": 1, "pgid": 4321, "state": "Z"}]
+        result, _, _, process = self.terminate_fixture(
+            rows, errno.EPERM, returncode=None, reap_on_kill=False
+        )
+        self.assertIsNone(process.returncode)
+        self.assertFalse(result["reaped"])
+        self.assertFalse(result["cleanup_complete"])
+        self.assertEqual(result["group_state"], "zombie_only")
+
+    def test_deadline_exhaustion_cannot_produce_cleanup_success(self):
+        clock = FakeClock()
+        process = FakeOwnedProcess(4321, clock, 0)
+        signals = []
+
+        def kill_group(pid, signum):
+            signals.append(signum)
+
+        def observer(pgid, deadline, monotonic):
+            return {
+                "status": "valid",
+                "exit_code": 0,
+                "stderr": "",
+                "rows": [],
+                "elapsed_seconds": 0,
+                "argv": ["/bin/ps", "-g", str(pgid), "-o", "pid=,ppid=,pgid=,stat="],
+            }
+
+        with mock.patch.object(evidence, "TERMINATE_GRACE_SECONDS", 5):
+            result = evidence._terminate_owned_process(
+                process,
+                clock.monotonic,
+                kill_group,
+                1,
+                observe_group=observer,
+                sleep=clock.advance,
+            )
+        self.assertFalse(result["cleanup_complete"])
+        self.assertEqual(result["group_state"], "unknown")
+        self.assertEqual(signals, [signal.SIGTERM, 0])
+
+    def test_reaped_leader_observation_count_is_bounded_and_does_not_spin(self):
+        rows = [{"pid": 88, "ppid": 1, "pgid": 4321, "state": "S"}]
+        result, _, snapshots, _ = self.terminate_fixture(rows, None)
+        self.assertEqual(result["group_state"], "live")
+        self.assertLessEqual(len(snapshots), evidence.MAX_GROUP_OBSERVATIONS)
+        self.assertGreaterEqual(result["elapsed_seconds"], 0)
+
     def run_admission(self, root, factory, state="Shutdown", cancellation=lambda: None):
         log_dir = root / "logs"
         log_dir.mkdir()
@@ -522,6 +687,36 @@ class SimulatorSupervisionTests(unittest.TestCase):
             self.assertTrue(termination["reaped"])
             self.assertEqual(factory.signals[:2], [signal.SIGTERM, evidence.SIGKILL])
 
+    def test_completed_cleanup_does_not_change_failed_admission_status(self):
+        timeout_values = {
+            "ADMISSION_BUDGET_SECONDS": 10,
+            "BOOT_TIMEOUT_SECONDS": 0.2,
+            "DIAGNOSTIC_TIMEOUT_SECONDS": 0.2,
+            "TERMINATE_GRACE_SECONDS": 0.2,
+            "KILL_REAP_SECONDS": 0.2,
+            "PROCESS_POLL_SECONDS": 0.1,
+        }
+        snapshot = {
+            "argv": ["/bin/ps", "-g", "1000", "-o", "pid=,ppid=,pgid=,stat="],
+            "exit_code": 0,
+            "errno": None,
+            "elapsed_seconds": 0.01,
+            "rows": [{"pid": 88, "ppid": 1, "pgid": 1000, "state": "Z"}],
+            "stdout_bytes": 20,
+            "stderr": "",
+            "status": "valid",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            factory = FakeSimctlFactory(FakeClock(), hang_phase="boot")
+            with mock.patch.multiple(evidence, **timeout_values), mock.patch.object(
+                evidence, "_ps_group_snapshot", return_value=snapshot
+            ):
+                record = self.run_admission(Path(temporary), factory)
+        termination = record["phases"]["boot"]["termination"]
+        self.assertEqual(record["status"], "timed_out")
+        self.assertEqual(record["phases"]["boot"]["status"], "timed_out")
+        self.assertTrue(termination["cleanup_complete"])
+
     def test_signal_cancellation_stops_gradle_authorizing_phases(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -619,45 +814,108 @@ class SimulatorSupervisionTests(unittest.TestCase):
         if sys.platform != "darwin":
             self.skipTest("POSIX process-group test requires macOS and is not proved on Windows")
         child_code = (
-            "import signal,threading;"
+            "import os,signal,threading;"
             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-            "print('child-ready',flush=True);"
+            "print(f'child-ready:{os.getpid()}:{os.getpgrp()}',flush=True);"
             "threading.Event().wait()"
         )
         parent_code = (
-            "import signal,subprocess,sys\n"
-            "signal.signal(signal.SIGCHLD,signal.SIG_IGN)\n"
-            f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\n"
-            "ready=child.stdout.readline().strip()\n"
-            "print(f'ready:{child.pid}:{ready}',flush=True)\n"
+            "import os,select,signal,subprocess,sys,time\n"
             "def stop(*_):\n"
             "    print('parent-terminated',flush=True)\n"
             "    sys.exit(0)\n"
             "signal.signal(signal.SIGTERM,stop)\n"
-            "sys.stdin.read()\n"
+            "signal.signal(signal.SIGCHLD,signal.SIG_IGN)\n"
+            f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)\n"
+            "deadline=time.monotonic()+10\n"
+            "ready_bytes=bytearray()\n"
+            "while b'\\n' not in ready_bytes and len(ready_bytes)<=65536:\n"
+            "    remaining=deadline-time.monotonic()\n"
+            "    if remaining<=0 or not select.select([child.stdout],[],[],remaining)[0]: raise RuntimeError('child readiness timed out')\n"
+            "    ready_bytes.extend(os.read(child.stdout.fileno(),min(4096,65537-len(ready_bytes))))\n"
+            "if len(ready_bytes)>65536: raise RuntimeError('child readiness exceeded limit')\n"
+            "ready=ready_bytes.decode('utf-8').strip()\n"
+            "print(f'ready:{child.pid}:{os.getpgrp()}:{ready}',flush=True)\n"
+            "signal.pause()\n"
         )
         process = subprocess.Popen(
             [sys.executable, "-c", parent_code],
-            stdin=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             start_new_session=True,
         )
-        ready = process.stdout.readline()
-        self.assertIn("ready:", ready)
-        child_pid = int(ready.split(":")[1])
-        self.assertTrue(
-            (termination := evidence._terminate_owned_process(
-                process, time.monotonic, os.killpg, time.monotonic() + 15
-            ))["group_gone"]
-        )
-        self.assertTrue(termination["kill_sent"])
-        self.assertTrue(termination["reaped"])
-        output = process.stdout.read()
-        self.assertIn("parent-terminated", output)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        output = bytearray()
+        child_pid = None
+        termination = None
+        deadline = time.monotonic() + 10
+        try:
+            while b"\n" not in output and len(output) <= evidence.MAX_GROUP_OBSERVATION_BYTES:
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "bounded child readiness handshake timed out")
+                readable, _, _ = select.select([process.stdout], [], [], remaining)
+                self.assertTrue(readable, "bounded child readiness handshake timed out")
+                output.extend(os.read(process.stdout.fileno(), min(4096, evidence.MAX_GROUP_OBSERVATION_BYTES + 1 - len(output))))
+            self.assertLessEqual(len(output), evidence.MAX_GROUP_OBSERVATION_BYTES)
+            ready = output.decode("utf-8").splitlines()[0]
+            self.assertIn("child-ready:", ready)
+            fields = ready.split(":")
+            child_pid = int(fields[1])
+            self.assertEqual(int(fields[2]), process.pid)
+            self.assertEqual(fields[3], "child-ready")
+            self.assertEqual(int(fields[4]), child_pid)
+            self.assertEqual(int(fields[5]), process.pid)
+            self.assertTrue(
+                (termination := evidence._terminate_owned_process(
+                    process, time.monotonic, os.killpg, time.monotonic() + 15
+                ))["cleanup_complete"],
+                json.dumps(termination, sort_keys=True),
+            )
+            diagnostic = json.dumps(
+                {
+                    "child_pid": child_pid,
+                    "child_pgid": process.pid,
+                    "termination": termination,
+                },
+                sort_keys=True,
+            )
+            self.assertTrue(termination["kill_sent"], diagnostic)
+            self.assertTrue(termination["leader_reaped"], diagnostic)
+            self.assertIn(termination["group_state"], {"absent", "zombie_only"}, diagnostic)
+            self.assertEqual(
+                [item["signal"] for item in termination["signal_results"]],
+                ["SIGTERM", "probe", "SIGKILL"],
+                diagnostic,
+            )
+            parent_output = bytearray(output)
+            parent_read_deadline = time.monotonic() + 1
+            while len(parent_output) <= evidence.MAX_GROUP_OBSERVATION_BYTES:
+                remaining = parent_read_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                readable, _, _ = select.select([process.stdout], [], [], remaining)
+                if not readable:
+                    break
+                chunk = os.read(
+                    process.stdout.fileno(),
+                    min(4096, evidence.MAX_GROUP_OBSERVATION_BYTES + 1 - len(parent_output)),
+                )
+                if not chunk:
+                    break
+                parent_output.extend(chunk)
+            self.assertIn("parent-terminated", parent_output.decode("utf-8"), diagnostic)
+            self.assertEqual(len(termination["observations"]) <= evidence.MAX_GROUP_OBSERVATIONS, True)
+        finally:
+            if termination is None and process.poll() is None:
+                termination = evidence._terminate_owned_process(
+                    process, time.monotonic, os.killpg, time.monotonic() + 15
+                )
+            if process.stdout is not None:
+                process.stdout.close()
+            if child_pid is not None and termination is not None:
+                state = termination.get("group_state")
+                self.assertIn(state, {"absent", "zombie_only"}, json.dumps(termination, sort_keys=True))
 
 
 class SimulatorAdmissionTests(unittest.TestCase):
