@@ -1090,7 +1090,7 @@ def _verify_binary_evidence(
     command = build[block_start:block_end]
     lines = [line.strip() for line in command.splitlines() if line.strip()]
     if (
-        len(lines) != 7
+        len(lines) < 7
         or not re.fullmatch(r"Load command \d+", lines[0])
         or lines[1] != "cmd LC_BUILD_VERSION"
         or not re.fullmatch(r"cmdsize \d+", lines[2])
@@ -1100,6 +1100,17 @@ def _verify_binary_evidence(
         or not re.fullmatch(r"ntools \d+", lines[6])
     ):
         raise EvidenceError("vtool output has an unknown LC_BUILD_VERSION format")
+    tool_count = int(lines[6].split()[1])
+    tool_lines = lines[7:]
+    if len(tool_lines) != tool_count * 2:
+        raise EvidenceError("vtool tool/version entries do not match ntools")
+    for index in range(tool_count):
+        tool_line, version_line = tool_lines[index * 2 : index * 2 + 2]
+        if (
+            tool_line != "tool LD"
+            or not re.fullmatch(r"version \d+(?:\.\d+)*", version_line)
+        ):
+            raise EvidenceError("vtool output has an unknown tool/version entry")
     if lines[3] != "platform IOSSIMULATOR":
         raise EvidenceError("SDK test executable is not proven for IOSSIMULATOR")
 

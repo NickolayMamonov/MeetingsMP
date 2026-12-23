@@ -33,7 +33,7 @@ def binary_identity():
     }
 
 
-def binary_build(platform="IOSSIMULATOR"):
+def binary_build(platform="IOSSIMULATOR", tools=""):
     return (
         "Load command 0\n"
         "      cmd LC_BUILD_VERSION\n"
@@ -41,7 +41,8 @@ def binary_build(platform="IOSSIMULATOR"):
         f" platform {platform}\n"
         "    minos 18.0\n"
         "      sdk 26.0\n"
-        "   ntools 0\n"
+        f"   ntools {len(tools.splitlines()) // 2}\n"
+        f"{tools}"
     )
 
 
@@ -1335,11 +1336,38 @@ class PayloadVerificationTests(unittest.TestCase):
                     evidence._verify_directory(root)
 
     def test_binary_proof_rejects_wrong_arch_platform_load_commands_and_exit(self):
+        observed_apple_output = (
+            "Load command 10\n"
+            "      cmd LC_BUILD_VERSION\n"
+            "  cmdsize 32\n"
+            " platform IOSSIMULATOR\n"
+            "    minos 14.0\n"
+            "      sdk 26.0\n"
+            "   ntools 1\n"
+            "     tool LD\n"
+            "  version 1221.4\n"
+        )
+        observed_temporary = tempfile.TemporaryDirectory()
+        observed_root = Path(observed_temporary.name) / "payload"
+        observed_root.mkdir()
+        with observed_temporary:
+            make_complete_payload(observed_root, expected_xml())
+            (observed_root / "logs" / "test-binary-build.log").write_text(
+                observed_apple_output, encoding="utf-8"
+            )
+            reseal_payload(observed_root)
+            self.assertTrue(evidence._verify_directory(observed_root)["passed"])
+
         variants = (
             ("x86_64\n", binary_build(), None),
             ("arm64 x86_64\n", binary_build(), None),
             ("arm64\n", binary_build("IOS"), None),
             ("arm64\n", binary_build("MACOS"), None),
+            ("arm64\n", binary_build("IOSSIMULATOR EXTRA"), None),
+            ("arm64\n", binary_build(tools="tool LD\n"), None),
+            ("arm64\n", binary_build(tools="tool LD\nversion 1.2\nextra field\n"), None),
+            ("arm64\n", binary_build(tools="tool UNKNOWN\nversion 1.2\n"), None),
+            ("arm64\n", binary_build(tools="tool LD\nversion unknown\n"), None),
             ("arm64\n", "Load command 0\n cmd LC_SEGMENT_64\n platform IOSSIMULATOR\n minos 18.0\n sdk 26.0\n", None),
             ("arm64\n", binary_build() + binary_build().replace("Load command 0", "Load command 1"), None),
             ("", binary_build(), None),
