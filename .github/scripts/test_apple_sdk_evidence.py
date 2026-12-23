@@ -207,7 +207,9 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
     }
     (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
     if task_log is None:
-        task_log = "\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS)
+        task_log = "\n".join(
+            [*(f"> Task {task}" for task in evidence.EXPECTED_TASKS), "BUILD SUCCESSFUL in 1s"]
+        )
     runtime_id = "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
     runtimes = {
         "runtimes": [
@@ -272,10 +274,11 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
         (root / "xml" / "TEST-suite.xml").write_text(xml, encoding="utf-8")
     cases = evidence._parse_xml(root)
     (root / "cases.json").write_text(json.dumps(cases, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    task_observations = evidence._parse_task_log(task_log)
     outcomes = {
         "exit_code": exit_code,
-        "tasks": evidence._task_outcomes(task_log),
-        "all_required_tasks_executed": evidence._task_outcomes(task_log)
+        **task_observations,
+        "all_required_tasks_executed": task_observations["tasks"]
         == {task: "EXECUTED" for task in evidence.EXPECTED_TASKS},
         "command": evidence._gradle_command(SIMULATOR_UUID),
         "started_at": "2026-12-10T00:00:00Z",
@@ -985,24 +988,91 @@ class IdentityAndTaskTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(evidence.EvidenceError):
                 evidence._required_identity(identity)
 
-    def test_task_outcomes_require_each_expected_task_exactly_once_and_executed(self):
-        good = "\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS)
-        self.assertEqual(evidence._task_outcomes(good), {task: "EXECUTED" for task in evidence.EXPECTED_TASKS})
-        for line in (
-            "> Task :meetings-sdk:iosSimulatorArm64Test FAILED",
-            "> Task :meetings-sdk:iosSimulatorArm64Test SKIPPED",
-            "> Task :meetings-sdk:iosSimulatorArm64Test NO-SOURCE",
-            "> Task :meetings-sdk:iosSimulatorArm64Test UP-TO-DATE",
-            "> Task :meetings-sdk:iosSimulatorArm64Test FROM-CACHE",
-            "> Task :meetings-sdk:iosSimulatorArm64Test UNKNOWN-OUTCOME",
-        ):
-            altered = good.replace("> Task :meetings-sdk:iosSimulatorArm64Test", line)
-            self.assertNotEqual(
-                evidence._task_outcomes(altered),
-                {task: "EXECUTED" for task in evidence.EXPECTED_TASKS},
-            )
-        self.assertNotEqual(evidence._task_outcomes(good + "\n> Task :meetings-sdk:iosSimulatorArm64Test"), {task: "EXECUTED" for task in evidence.EXPECTED_TASKS})
-        self.assertNotEqual(evidence._task_outcomes(good.replace("> Task :meetings-sdk:compileKotlinIosArm64\n", "")), {task: "EXECUTED" for task in evidence.EXPECTED_TASKS})
+    def test_task_parser_accepts_repeated_bare_headers_and_records_exact_lines(self):
+        task = ":meetings-shared:linkDebugFrameworkIosSimulatorArm64"
+        log_text = "\n".join(
+            [
+                f"> Task {evidence.EXPECTED_TASKS[0]}",
+                f"> Task {task}",
+                "w: repeated framework operation header from an earlier output batch",
+                "> Task :meetings-sdk:iosSimulatorArm64Test",
+                "> Task :meetings-sdk:compileKotlinIosSimulatorArm64",
+                f"> Task {task}",
+                "BUILD SUCCESSFUL in 3m 10s",
+            ]
+        )
+        parsed = evidence._parse_task_log(log_text)
+        self.assertEqual(parsed["tasks"], {required: "EXECUTED" for required in evidence.EXPECTED_TASKS})
+        self.assertEqual(
+            [record for record in parsed["task_headers"] if record["task"] == task],
+            [
+                {"task": task, "suffix": "", "line_number": 2},
+                {"task": task, "suffix": "", "line_number": 6},
+            ],
+        )
+        evidence._verify_task_log(log_text, parsed)
+
+    def test_task_parser_rejects_missing_prefix_collisions_and_every_suffix(self):
+        base = [f"> Task {task}" for task in evidence.EXPECTED_TASKS]
+        adverse_suffixes = (
+            "FAILED",
+            "SKIPPED",
+            "NO-SOURCE",
+            "UP-TO-DATE",
+            "FROM-CACHE",
+            "UNKNOWN-OUTCOME",
+        )
+        for suffix in adverse_suffixes:
+            for position in ("before", "after"):
+                lines = list(base)
+                index = evidence.EXPECTED_TASKS.index(":meetings-sdk:iosSimulatorArm64Test")
+                if position == "before":
+                    lines[index] = f"> Task :meetings-sdk:iosSimulatorArm64Test {suffix}"
+                else:
+                    lines[index] += f"\n> Task :meetings-sdk:iosSimulatorArm64Test {suffix}"
+                lines.append("BUILD SUCCESSFUL in 1s")
+                with self.subTest(suffix=suffix, position=position):
+                    parsed = evidence._parse_task_log("\n".join(lines))
+                    with self.assertRaises(evidence.EvidenceError):
+                        evidence._verify_task_log("\n".join(lines), parsed)
+
+        missing = "\n".join([*base[:-1], "BUILD SUCCESSFUL in 1s"])
+        collision = "\n".join(
+            [*base[:-1], "> Task :meetings-sdk:iosSimulatorArm64TestExtra", "BUILD SUCCESSFUL in 1s"]
+        )
+        for log_text in (missing, collision):
+            with self.subTest(log_text=log_text), self.assertRaises(evidence.EvidenceError):
+                evidence._verify_task_log(log_text, evidence._parse_task_log(log_text))
+
+    def test_task_parser_requires_one_successful_terminal_summary_and_zero_exit(self):
+        tasks = [f"> Task {task}" for task in evidence.EXPECTED_TASKS]
+        variants = (
+            "\n".join(tasks),
+            "\n".join([*tasks, "BUILD FAILED in 1s"]),
+            "\n".join([*tasks, "BUILD SUCCESSFUL in 1s", "BUILD SUCCESSFUL in 2s"]),
+            "\n".join([*tasks, "BUILD SUCCESSFUL without duration"]),
+            "\n".join([*tasks, "BUILD SUCCESSFUL in 1s", f"> Task {evidence.EXPECTED_TASKS[0]}"]),
+            "\n".join([*tasks, "BUILD SUCCESSFUL in 1s", "warning after build summary"]),
+        )
+        for log_text in variants:
+            parsed = evidence._parse_task_log(log_text)
+            with self.subTest(log_text=log_text), self.assertRaises(evidence.EvidenceError):
+                evidence._verify_task_log(log_text, parsed)
+
+    def test_failed_duplicate_header_cannot_be_masked_by_bare_header(self):
+        task = ":meetings-sdk:iosSimulatorArm64Test"
+        log_text = "\n".join(
+            [
+                *(f"> Task {required}" for required in evidence.EXPECTED_TASKS[:-1]),
+                f"> Task {task}",
+                f"> Task {task} FAILED",
+                "BUILD SUCCESSFUL in 1s",
+            ]
+        )
+        parsed = evidence._parse_task_log(log_text)
+        self.assertEqual(parsed["tasks"][task], "ADVERSE_OR_UNKNOWN")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence._verify_task_log(log_text, parsed)
 
 
 class XmlEvidenceTests(unittest.TestCase):
@@ -1231,12 +1301,36 @@ class PayloadVerificationTests(unittest.TestCase):
             ("\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS[:-1]), 0),
             ("\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS[:-1]) + "\n> Task :meetings-sdk:iosSimulatorArm64Test FAILED", 1),
             ("\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS[:-1]) + "\n> Task :meetings-sdk:iosSimulatorArm64Test UP-TO-DATE", 0),
+            ("\n".join([*(f"> Task {task}" for task in evidence.EXPECTED_TASKS), "BUILD SUCCESSFUL in 1s"]), 1),
         ):
             temporary = tempfile.TemporaryDirectory()
             root = Path(temporary.name) / "payload"
             root.mkdir()
             with temporary:
                 make_complete_payload(root, expected_xml(), task_log, exit_code)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
+    def test_header_occurrences_and_build_summary_are_recomputed_from_raw_log(self):
+        for field, mutate in (
+            ("task_headers", lambda value: value[0].update({"line_number": 999})),
+            ("task_headers", lambda value: value[0].update({"suffix": "FAILED"})),
+            ("build_summaries", lambda value: value[0].update({"line_number": 999})),
+            ("tasks", lambda value: value.update({evidence.EXPECTED_TASKS[0]: "MISSING"})),
+            ("task_headers_after_summary", lambda value: not value),
+        ):
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(field=field):
+                make_complete_payload(root, expected_xml())
+                outcomes_path = root / "outcomes.json"
+                outcomes = json.loads(outcomes_path.read_text(encoding="utf-8"))
+                changed = mutate(outcomes[field])
+                if changed is not None:
+                    outcomes[field] = changed
+                outcomes_path.write_text(json.dumps(outcomes), encoding="utf-8")
+                reseal_payload(root)
                 with self.assertRaises(evidence.EvidenceError):
                     evidence._verify_directory(root)
 
@@ -1437,6 +1531,48 @@ class PayloadVerificationTests(unittest.TestCase):
             with self.assertRaises(evidence.EvidenceError):
                 evidence._verify_directory(output)
 
+    def test_collection_does_not_authorize_run_without_terminal_build_summary(self):
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name)
+        logs = root / "logs"
+        xml = root / "xml"
+        logs.mkdir()
+        xml.mkdir()
+        identity_path = root / "identity.json"
+        environment_path = root / "environment.json"
+        task_log = logs / "gradle-apple.log"
+        output = root / "payload"
+        github_output = root / "github-output"
+        identity_path.write_text(json.dumps(valid_identity()), encoding="utf-8")
+        environment_path.write_text(
+            json.dumps({"simulator": {"udid": SIMULATOR_UUID}}), encoding="utf-8"
+        )
+        task_log.write_text(
+            "\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS),
+            encoding="utf-8",
+        )
+        (xml / "TEST-suite.xml").write_text(expected_xml(), encoding="utf-8")
+        args = type(
+            "Args",
+            (),
+            {
+                "output": output,
+                "identity": identity_path,
+                "environment": environment_path,
+                "task_log": task_log,
+                "log_dir": logs,
+                "xml_dir": xml,
+                "exit_code": 0,
+                "simulator_udid": SIMULATOR_UUID,
+                "started_at": "2026-12-10T00:00:00Z",
+                "completed_at": "2026-12-10T00:01:00Z",
+            },
+        )()
+        with temporary, mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(github_output)}):
+            evidence.collect(args)
+            self.assertTrue(json.loads((output / "cases.json").read_text(encoding="utf-8"))["passed"])
+            self.assertIn("validation_passed=false", github_output.read_text(encoding="utf-8"))
+
 
 class WorkflowBinaryInvocationTests(unittest.TestCase):
     def test_binary_step_uses_sibling_ci_helper_and_propagates_verifier_failures(self):
@@ -1477,6 +1613,20 @@ class WorkflowBinaryInvocationTests(unittest.TestCase):
         helper_reference = '"$GITHUB_WORKSPACE/ci/.github/scripts/apple_sdk_evidence.py"'
         self.assertEqual(workflow_command.count(helper_reference), 1)
         self.assertIn('--source-root "$PWD"', workflow_command)
+        path_check_starts = [
+            index
+            for index, line in enumerate(step_lines)
+            if line.startswith("          TEST_BINARY=")
+        ]
+        self.assertEqual(len(path_check_starts), 1)
+        path_check_lines = []
+        for line in step_lines[path_check_starts[0]:]:
+            if line.startswith("          "):
+                path_check_lines.append(line[10:])
+            if line.strip() == 'test "$binary_path" = "$PWD/$TEST_BINARY"':
+                break
+        self.assertEqual(path_check_lines[-1], 'test "$binary_path" = "$PWD/$TEST_BINARY"')
+        self.assertIn('Path(sys.argv[1]).resolve(strict=True)', "\n".join(path_check_lines))
 
         if os.name == "nt":
             bash = Path("C:/Program Files/Git/bin/bash.exe")
@@ -1485,15 +1635,28 @@ class WorkflowBinaryInvocationTests(unittest.TestCase):
         self.assertTrue(bash.is_file(), f"required Bash executable is unavailable: {bash}")
         interpreter = shlex.quote(sys.executable.replace("\\", "/"))
         executable_command = workflow_command.replace("python3 -B", f"{interpreter} -B", 1)
+        if os.name == "nt":
+            path_check_lines = [
+                line
+                for line in path_check_lines
+                if line not in {'test -x "$TEST_BINARY"', 'test "$binary_path" = "$PWD/$TEST_BINARY"'}
+            ]
+        executable_path_checks = "\n".join(path_check_lines).replace(
+            "python3 -c", f"{interpreter} -c", 1
+        ) + '\nprintf "%s\\n" "$binary_path"'
+        complete_command = f"{executable_path_checks}\n{executable_command}"
 
-        def run_command(command, source, workspace, evidence_root):
+        def run_command(command, source, workspace, evidence_root, path_prefix=None):
             environment = os.environ.copy()
             environment.update(
                 {
                     "GITHUB_WORKSPACE": str(workspace),
                     "EVIDENCE_SOURCE": str(evidence_root),
+                    "REALPATH_MARKER": str(workspace / "realpath invoked.marker"),
                 }
             )
+            if path_prefix is not None:
+                environment["PATH"] = str(path_prefix) + os.pathsep + environment["PATH"]
             return subprocess.run(
                 [str(bash), "-e", "-u", "-o", "pipefail", "-c", command],
                 cwd=source,
@@ -1519,12 +1682,36 @@ class WorkflowBinaryInvocationTests(unittest.TestCase):
             binary = source / evidence.TEST_BINARY_PATH
             binary.parent.mkdir(parents=True)
             binary.write_bytes(TEST_BINARY)
-            binary.chmod(0o755)
+            subprocess.run(
+                [str(bash), "-c", 'chmod +x "$1"', "fixture", str(binary)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            realpath_stub = workspace / "bin with spaces"
+            realpath_stub.mkdir()
+            realpath = realpath_stub / "realpath"
+            realpath.write_text(
+                '#!/bin/sh\n: > "$REALPATH_MARKER"\nexit 91\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [str(bash), "-c", 'chmod +x "$1"', "fixture", str(realpath)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
             base_evidence.mkdir()
             make_complete_payload(base_evidence, expected_xml())
 
-            valid = run_command(executable_command, source, workspace, base_evidence)
-            self.assertEqual(valid.returncode, 0, valid.stderr)
+            valid = run_command(complete_command, source, workspace, base_evidence, realpath_stub)
+            self.assertEqual(
+                valid.returncode,
+                0,
+                f"command={complete_command!r}\nstdout={valid.stdout!r}\nstderr={valid.stderr!r}",
+            )
+            self.assertEqual(Path(valid.stdout.splitlines()[0]), binary.resolve())
+            self.assertFalse((workspace / "realpath invoked.marker").exists())
 
             old_relative_command = executable_command.replace(
                 helper_reference, "ci/.github/scripts/apple_sdk_evidence.py"
@@ -1532,21 +1719,63 @@ class WorkflowBinaryInvocationTests(unittest.TestCase):
             old_relative = run_command(old_relative_command, source, workspace, base_evidence)
             self.assertNotEqual(old_relative.returncode, 0)
 
-            cases = (
+            cases = [
                 "wrong_source_root",
                 "missing_binary",
+                "directory_binary",
                 "mutated_binary",
                 "invalid_path",
                 "wrong_hash",
                 "wrong_platform",
                 "wrong_architecture",
+            ]
+            if os.name != "nt":
+                cases.append("nonexecutable_binary")
+            components = (
+                "meetings-sdk",
+                "build",
+                "bin",
+                "iosSimulatorArm64",
+                "debugTest",
+                "test.kexe",
             )
+            cases.extend(f"symlink_{component}" for component in components)
             for case in cases:
                 evidence_root = workspace / f"evidence {case}"
                 shutil.copytree(base_evidence, evidence_root)
+                if source.exists():
+                    shutil.rmtree(source)
+                source.mkdir()
+                binary = source / evidence.TEST_BINARY_PATH
+                binary.parent.mkdir(parents=True)
                 binary.write_bytes(TEST_BINARY)
-                binary.chmod(0o755)
-                command = executable_command
+                subprocess.run(
+                    [str(bash), "-c", 'chmod +x "$1"', "fixture", str(binary)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                command = complete_command
+                if case == "directory_binary":
+                    binary.unlink()
+                    binary.mkdir()
+                elif case == "nonexecutable_binary":
+                    binary.chmod(0o644)
+                elif case.startswith("symlink_"):
+                    component = case.removeprefix("symlink_")
+                    component_path = source.joinpath(
+                        *components[: components.index(component) + 1]
+                    )
+                    target = workspace / "outside-root targets" / component
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(component_path), str(target))
+                    try:
+                        component_path.symlink_to(
+                            target,
+                            target_is_directory=target.is_dir(),
+                        )
+                    except OSError:
+                        self.skipTest("symlink creation unavailable")
                 if case == "wrong_source_root":
                     command = command.replace(
                         '--source-root "$PWD"', '--source-root "$PWD/not-source"', 1
@@ -1581,9 +1810,10 @@ class WorkflowBinaryInvocationTests(unittest.TestCase):
                     )
 
                 with self.subTest(case=case):
-                    result = run_command(command, source, workspace, evidence_root)
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("evidence validation failed:", result.stderr)
+                    result = run_command(command, source, workspace, evidence_root, realpath_stub)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    if case in {"invalid_path", "wrong_hash", "wrong_platform", "wrong_architecture", "mutated_binary", "wrong_source_root"}:
+                        self.assertIn("evidence validation failed:", result.stderr)
 
 
 if __name__ == "__main__":

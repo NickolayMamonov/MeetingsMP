@@ -96,8 +96,9 @@ EXPECTED_CASES = {
 }
 EXPECTED_COUNT = sum(map(len, EXPECTED_CASES.values()))
 TASK_LINE = re.compile(
-    r"^> Task (?P<task>:[A-Za-z0-9_:.-]+)(?: (?P<outcome>FAILED|SKIPPED|NO-SOURCE|UP-TO-DATE|FROM-CACHE))?$"
+    r"^> Task (?P<task>:[A-Za-z0-9_:.-]+)(?: (?P<suffix>.*))?$"
 )
+BUILD_SUMMARY_LINE = re.compile(r"^BUILD (?P<status>SUCCESSFUL|FAILED) in .+$")
 XML_FILE = re.compile(r"TEST-[A-Za-z0-9_.-]+\.xml$")
 SIMULATOR_UDID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 PAYLOAD_FILES = {
@@ -916,19 +917,81 @@ def _device_from_simctl(runtimes: object, devices: object) -> dict[str, str]:
     }
 
 
-def _task_outcomes(log_text: str) -> dict[str, str]:
+def _parse_task_log(log_text: str) -> dict[str, object]:
     observed: dict[str, list[str]] = {task: [] for task in EXPECTED_TASKS}
-    for line in log_text.splitlines():
-        match = TASK_LINE.fullmatch(line.strip())
+    headers: list[dict[str, object]] = []
+    summaries: list[dict[str, object]] = []
+    for line_number, line in enumerate(log_text.splitlines(), start=1):
+        match = TASK_LINE.fullmatch(line)
         if match and match["task"] in observed:
-            observed[match["task"]].append(match["outcome"] or "EXECUTED")
-    outcomes = {}
-    for task, results in observed.items():
-        if len(results) != 1:
-            outcomes[task] = "MISSING_OR_DUPLICATE"
-        else:
-            outcomes[task] = results[0]
-    return outcomes
+            suffix = match["suffix"] or ""
+            observed[match["task"]].append(suffix)
+            headers.append(
+                {"task": match["task"], "suffix": suffix, "line_number": line_number}
+            )
+        if line.startswith("BUILD SUCCESSFUL") or line.startswith("BUILD FAILED"):
+            summary_match = BUILD_SUMMARY_LINE.fullmatch(line)
+            summaries.append(
+                {
+                    "status": summary_match["status"] if summary_match else "INVALID",
+                    "text": line,
+                    "line_number": line_number,
+                }
+            )
+    outcomes = {
+        task: (
+            "MISSING"
+            if not suffixes
+            else "ADVERSE_OR_UNKNOWN"
+            if any(suffixes)
+            else "EXECUTED"
+        )
+        for task, suffixes in observed.items()
+    }
+    successful_summaries = [summary for summary in summaries if summary["status"] == "SUCCESSFUL"]
+    summary_line = successful_summaries[0]["line_number"] if len(successful_summaries) == 1 else None
+    last_content_line = max(
+        (line_number for line_number, line in enumerate(log_text.splitlines(), start=1) if line.strip()),
+        default=None,
+    )
+    return {
+        "tasks": outcomes,
+        "task_headers": headers,
+        "build_summaries": summaries,
+        "build_summary_terminal": (
+            summary_line is not None and summary_line == last_content_line
+        ),
+        "task_headers_after_summary": (
+            summary_line is not None
+            and any(header["line_number"] > summary_line for header in headers)
+        ),
+    }
+
+
+def _verify_task_log(log_text: str, outcomes: dict[str, object]) -> None:
+    parsed = _parse_task_log(log_text)
+    if any(
+        outcomes.get(key) != parsed[key]
+        for key in (
+            "tasks",
+            "task_headers",
+            "build_summaries",
+            "build_summary_terminal",
+            "task_headers_after_summary",
+        )
+    ):
+        raise EvidenceError("recorded Gradle task observations differ from the actual log")
+    if parsed["tasks"] != {task: "EXECUTED" for task in EXPECTED_TASKS}:
+        raise EvidenceError("required Gradle tasks have missing, adverse, or unknown outcomes")
+    summaries = parsed["build_summaries"]
+    if (
+        not isinstance(summaries, list)
+        or len(summaries) != 1
+        or summaries[0]["status"] != "SUCCESSFUL"
+        or parsed["build_summary_terminal"] is not True
+        or parsed["task_headers_after_summary"] is not False
+    ):
+        raise EvidenceError("Gradle log does not prove one successful terminal build summary")
 
 
 def _gradle_command(simulator_udid: str) -> list[str]:
@@ -1249,8 +1312,7 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
             raise EvidenceError(f"source task discovery did not prove {task}")
     if "--device" not in _read_log(root, "gradle-help-iosSimulatorArm64Test.log"):
         raise EvidenceError("Gradle task help does not expose the selected-device option")
-    if _task_outcomes(_read_log(root, "gradle-apple.log")) != outcomes.get("tasks"):
-        raise EvidenceError("recorded task outcomes differ from the actual Gradle log")
+    _verify_task_log(_read_log(root, "gradle-apple.log"), outcomes)
 
     selected = _device_from_simctl(
         _json_file(root / "logs" / "simctl-runtimes.log"),
@@ -1517,6 +1579,8 @@ def _verify_directory(root: Path) -> dict[str, object]:
         raise EvidenceError("Gradle command did not exit successfully")
     if outcomes.get("tasks") != {task: "EXECUTED" for task in EXPECTED_TASKS}:
         raise EvidenceError("required Gradle task outcomes are not all executed")
+    if outcomes.get("all_required_tasks_executed") is not True:
+        raise EvidenceError("recorded required-task aggregate is not passing")
     if (
         environment.get("architecture") != "arm64"
         or not str(environment.get("macos", "")).startswith("15.")
@@ -1620,13 +1684,14 @@ def collect(args: argparse.Namespace) -> None:
             if path.stat().st_size > MAX_LOG_BYTES:
                 raise EvidenceError(f"command log is oversized: {path.name}")
             shutil.copyfile(path, target)
-    tasks = _task_outcomes(log_text)
+    task_observations = _parse_task_log(log_text)
     _write_json(
         out / "outcomes.json",
         {
             "exit_code": args.exit_code,
-            "tasks": tasks,
-            "all_required_tasks_executed": tasks == {task: "EXECUTED" for task in EXPECTED_TASKS},
+            **task_observations,
+            "all_required_tasks_executed": task_observations["tasks"]
+            == {task: "EXECUTED" for task in EXPECTED_TASKS},
             "command": _gradle_command(args.simulator_udid)
             if SIMULATOR_UDID.fullmatch(args.simulator_udid)
             else None,
@@ -1670,7 +1735,7 @@ def collect(args: argparse.Namespace) -> None:
     print(f"Evidence collected; XML validation {'passed' if cases.get('passed') else 'failed'}")
     validation_passed = (
         args.exit_code == 0
-        and tasks == {task: "EXECUTED" for task in EXPECTED_TASKS}
+        and task_observations["tasks"] == {task: "EXECUTED" for task in EXPECTED_TASKS}
         and cases.get("passed") is True
         and SIMULATOR_UDID.fullmatch(args.simulator_udid) is not None
         and isinstance(environment, dict)

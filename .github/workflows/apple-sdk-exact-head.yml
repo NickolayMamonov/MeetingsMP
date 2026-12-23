@@ -226,7 +226,7 @@ jobs:
             current="$current/$component"
             test ! -L "$current"
           done
-          binary_path="$(realpath -e "$TEST_BINARY")"
+          binary_path="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$TEST_BINARY")"
           test "$binary_path" = "$PWD/$TEST_BINARY"
           lipo_path="$(xcrun --find lipo)"
           vtool_path="$(xcrun --find vtool)"
