@@ -209,7 +209,12 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
     (root / "environment.json").write_text(json.dumps(environment), encoding="utf-8")
     if task_log is None:
         task_log = "\n".join(
-            [*(f"> Task {task}" for task in evidence.EXPECTED_TASKS), "BUILD SUCCESSFUL in 1s"]
+            [
+                *(f"> Task {task}" for task in evidence.EXPECTED_TASKS),
+                "BUILD SUCCESSFUL in 1s",
+                "43 actionable tasks: 43 executed",
+                "Configuration cache entry stored.",
+            ]
         )
     runtime_id = "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
     runtimes = {
@@ -244,7 +249,7 @@ def make_complete_payload(root, xml=None, task_log=None, exit_code=0):
         "reviewed-blobs.log": "\n".join(f"{path} W={'a' * 40} H={'a' * 40}" for path in blobs),
         "source-commit.log": valid_identity()["S"],
         "uname.log": "arm64",
-        "sw_vers.log": "ProductName:\tmacOS\nProductVersion:\t15.7.1\nBuildVersion:\t24G90\n",
+        "sw_vers.log": "ProductName:\t\tmacOS\r\nProductVersion:\t\t15.7.1\r\nBuildVersion:\t\t24G90\r\n",
         "java.log": "java.specification.version = 21\nos.arch = aarch64\nTemurin OpenJDK Runtime Environment\n",
         "xcode.log": "Xcode 26.0.1\nBuild version 17A400\n",
         "sdks.log": "iOS 26.0\niOS Simulator 26.0\n",
@@ -1060,6 +1065,46 @@ class IdentityAndTaskTests(unittest.TestCase):
             with self.subTest(log_text=log_text), self.assertRaises(evidence.EvidenceError):
                 evidence._verify_task_log(log_text, parsed)
 
+    def test_task_parser_accepts_only_the_ordered_optional_success_footer(self):
+        prefix = "\n".join(f"> Task {task}" for task in evidence.EXPECTED_TASKS)
+        accepted = (
+            "BUILD SUCCESSFUL in 1s",
+            "BUILD SUCCESSFUL in 1s\n\n",
+            "BUILD SUCCESSFUL in 1s\n43 actionable tasks: 43 executed",
+            "BUILD SUCCESSFUL in 1s\n\nConfiguration cache entry stored.\n",
+            "BUILD SUCCESSFUL in 1s\n43 actionable tasks: 43 executed\nConfiguration cache entry stored.\n\n",
+        )
+        for summary in accepted:
+            log_text = f"{prefix}\n{summary}"
+            parsed = evidence._parse_task_log(log_text)
+            with self.subTest(summary=summary):
+                self.assertTrue(parsed["build_summary_terminal"])
+                evidence._verify_task_log(log_text, parsed)
+
+        rejected = (
+            "43 actionable tasks: 43 executed\n43 actionable tasks: 43 executed",
+            "Configuration cache entry stored.\n43 actionable tasks: 43 executed",
+            "43 actionable tasks: 43 executed\nConfiguration cache entry stored.\nConfiguration cache entry stored.",
+            "0 actionable tasks: 0 executed",
+            "43 actionable tasks: 42 executed",
+            "43 actionable tasks: 43 executed.",
+            "43 actionable tasks: 43 executed\n2 tasks failed",
+            "Configuration cache entry reused.",
+            "unknown Gradle output",
+            "> Task :unrelated:lateTask",
+            f"> Task {evidence.EXPECTED_TASKS[0]}",
+            "BUILD SUCCESSFUL in 1s\nBUILD SUCCESSFUL in 2s",
+            "BUILD SUCCESSFUL in 1s\nBUILD FAILED in 2s",
+            "BUILD SUCCESSFUL without duration",
+        )
+        for footer in rejected:
+            log_text = f"{prefix}\nBUILD SUCCESSFUL in 1s\n{footer}"
+            parsed = evidence._parse_task_log(log_text)
+            with self.subTest(footer=footer):
+                self.assertFalse(parsed["build_summary_terminal"])
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_task_log(log_text, parsed)
+
     def test_failed_duplicate_header_cannot_be_masked_by_bare_header(self):
         task = ":meetings-sdk:iosSimulatorArm64Test"
         log_text = "\n".join(
@@ -1204,6 +1249,48 @@ class PayloadVerificationTests(unittest.TestCase):
             with self.assertRaises(evidence.EvidenceError):
                 evidence._verify_directory(root)
 
+    def test_sw_vers_parser_accepts_only_exact_fields_with_ascii_separator_variation(self):
+        accepted = (
+            "ProductName:\t\tmacOS\nProductVersion:\t\t15.7.1\nBuildVersion:\t\t24H241\n",
+            "ProductName:\tmacOS\nProductVersion:\t15.7.1\nBuildVersion:\t24H241\n",
+            "ProductName:   macOS   \nProductVersion:\t 15.7.1 \t\nBuildVersion: 24H241\n",
+            "ProductName: \tmacOS\nProductVersion: 15.7.1\t\nBuildVersion:\t24H241\r\n",
+            "\r\nProductName:  macOS\r\n\r\nProductVersion:\t15.7.1\r\nBuildVersion: 24H241\r\n",
+        )
+        for sample in accepted:
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(sample=sample):
+                make_complete_payload(root, expected_xml())
+                (root / "logs" / "sw_vers.log").write_text(sample, encoding="utf-8")
+                reseal_payload(root)
+                self.assertTrue(evidence._verify_directory(root)["passed"])
+
+        rejected = (
+            "ProductName: macOSX\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nProductVersion: 15.7.10\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nProductVersion: 15.7.1-extra\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nProductName: macOS\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nProductName: Linux\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nBuildVersion: 24H241\n",
+            "ProductName: macOS\nProductVersion: 15.7.1\n",
+            "ProductName: macOS\nProductVersion: 15.7.1\nBuildVersion: 24H241\nUnknown: value\n",
+            "ProductName:\t\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+            "ProductName: macOS extra\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+            "ProductName : macOS\nProductVersion: 15.7.1\nBuildVersion: 24H241\n",
+        )
+        for sample in rejected:
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(sample=sample):
+                make_complete_payload(root, expected_xml())
+                (root / "logs" / "sw_vers.log").write_text(sample, encoding="utf-8")
+                reseal_payload(root)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
     def test_already_booted_simulator_has_explicit_valid_readiness_evidence(self):
         temporary = tempfile.TemporaryDirectory()
         root = Path(temporary.name) / "payload"
@@ -1317,6 +1404,8 @@ class PayloadVerificationTests(unittest.TestCase):
             ("task_headers", lambda value: value[0].update({"line_number": 999})),
             ("task_headers", lambda value: value[0].update({"suffix": "FAILED"})),
             ("build_summaries", lambda value: value[0].update({"line_number": 999})),
+            ("build_footer", lambda value: value[0].update({"line_number": 999})),
+            ("build_footer", lambda value: value[0].update({"text": "1 actionable tasks: 1 executed"})),
             ("tasks", lambda value: value.update({evidence.EXPECTED_TASKS[0]: "MISSING"})),
             ("task_headers_after_summary", lambda value: not value),
         ):

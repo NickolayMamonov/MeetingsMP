@@ -99,6 +99,10 @@ TASK_LINE = re.compile(
     r"^> Task (?P<task>:[A-Za-z0-9_:.-]+)(?: (?P<suffix>.*))?$"
 )
 BUILD_SUMMARY_LINE = re.compile(r"^BUILD (?P<status>SUCCESSFUL|FAILED) in .+$")
+SW_VERS_FIELD_LINE = re.compile(r"^(?P<key>[A-Za-z]+):[ \t]+(?P<value>[^ \t]+)[ \t]*$")
+ACTIONABLE_TASKS_LINE = re.compile(
+    r"^(?P<count>[0-9]+) actionable tasks: (?P=count) executed$"
+)
 XML_FILE = re.compile(r"TEST-[A-Za-z0-9_.-]+\.xml$")
 SIMULATOR_UDID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 PAYLOAD_FILES = {
@@ -921,7 +925,8 @@ def _parse_task_log(log_text: str) -> dict[str, object]:
     observed: dict[str, list[str]] = {task: [] for task in EXPECTED_TASKS}
     headers: list[dict[str, object]] = []
     summaries: list[dict[str, object]] = []
-    for line_number, line in enumerate(log_text.splitlines(), start=1):
+    lines = log_text.splitlines()
+    for line_number, line in enumerate(lines, start=1):
         match = TASK_LINE.fullmatch(line)
         if match and match["task"] in observed:
             suffix = match["suffix"] or ""
@@ -929,7 +934,7 @@ def _parse_task_log(log_text: str) -> dict[str, object]:
             headers.append(
                 {"task": match["task"], "suffix": suffix, "line_number": line_number}
             )
-        if line.startswith("BUILD SUCCESSFUL") or line.startswith("BUILD FAILED"):
+        if line.startswith("BUILD "):
             summary_match = BUILD_SUMMARY_LINE.fullmatch(line)
             summaries.append(
                 {
@@ -950,20 +955,38 @@ def _parse_task_log(log_text: str) -> dict[str, object]:
     }
     successful_summaries = [summary for summary in summaries if summary["status"] == "SUCCESSFUL"]
     summary_line = successful_summaries[0]["line_number"] if len(successful_summaries) == 1 else None
-    last_content_line = max(
-        (line_number for line_number, line in enumerate(log_text.splitlines(), start=1) if line.strip()),
-        default=None,
+    footer = (
+        [
+            {"line_number": line_number, "text": line}
+            for line_number, line in enumerate(lines[summary_line:], start=summary_line + 1)
+            if line.strip()
+        ]
+        if summary_line is not None
+        else []
     )
+    footer_valid = True
+    expected_footer_index = 0
+    count_match = (
+        ACTIONABLE_TASKS_LINE.fullmatch(str(footer[0]["text"])) if footer else None
+    )
+    if count_match is not None:
+        footer_valid = any(digit != "0" for digit in count_match["count"])
+        expected_footer_index += 1
+    if (
+        len(footer) > expected_footer_index
+        and footer[expected_footer_index]["text"] == "Configuration cache entry stored."
+    ):
+        expected_footer_index += 1
+    footer_valid = footer_valid and expected_footer_index == len(footer)
     return {
         "tasks": outcomes,
         "task_headers": headers,
         "build_summaries": summaries,
-        "build_summary_terminal": (
-            summary_line is not None and summary_line == last_content_line
-        ),
+        "build_footer": footer,
+        "build_summary_terminal": summary_line is not None and footer_valid,
         "task_headers_after_summary": (
             summary_line is not None
-            and any(header["line_number"] > summary_line for header in headers)
+            and any(line.startswith("> Task ") for line in lines[summary_line:])
         ),
     }
 
@@ -976,6 +999,7 @@ def _verify_task_log(log_text: str, outcomes: dict[str, object]) -> None:
             "tasks",
             "task_headers",
             "build_summaries",
+            "build_footer",
             "build_summary_terminal",
             "task_headers_after_summary",
         )
@@ -1305,7 +1329,22 @@ def _verify_execution_logs(root: Path, identity: dict[str, object], environment:
     if _read_log(root, "uname.log").strip() != "arm64":
         raise EvidenceError("host is not native arm64")
     macos_log = _read_log(root, "sw_vers.log")
-    if "ProductName:	macOS" not in macos_log or f"ProductVersion:	{environment['macos']}" not in macos_log:
+    macos_fields: dict[str, str] = {}
+    for line in macos_log.splitlines():
+        if not line.strip(" \t"):
+            continue
+        match = SW_VERS_FIELD_LINE.fullmatch(line)
+        if not match:
+            raise EvidenceError("macOS inventory contains a malformed field")
+        key, value = match.groups()
+        if key not in {"ProductName", "ProductVersion", "BuildVersion"}:
+            raise EvidenceError("macOS inventory contains an unknown field")
+        if key in macos_fields:
+            raise EvidenceError("macOS inventory contains a duplicate field")
+        macos_fields[key] = value
+    if set(macos_fields) != {"ProductName", "ProductVersion", "BuildVersion"}:
+        raise EvidenceError("macOS inventory is missing a required field")
+    if macos_fields["ProductName"] != "macOS" or macos_fields["ProductVersion"] != environment["macos"]:
         raise EvidenceError("macOS inventory log disagrees with environment metadata")
     java_log = _read_log(root, "java.log")
     if "java.specification.version = 21" not in java_log or "os.arch = aarch64" not in java_log:
