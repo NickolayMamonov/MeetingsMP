@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -83,6 +85,14 @@ def selected_simulator(state="Shutdown"):
 
 def admission_record(state="Shutdown"):
     specs = evidence._phase_specs(SIMULATOR_UUID)
+    post_state_log = json.dumps(
+        {"devices": simulator_inventory("Booted")["devices"]}
+    )
+    log_lengths = {
+        "boot": 0,
+        "bootstatus": len(f"Simulator booted{os.linesep}".encode("utf-8")),
+        "post_state": len(post_state_log.encode("utf-8")),
+    }
     phases = {}
     for name in evidence.ADMISSION_PHASE_NAMES:
         spec = specs[name]
@@ -101,6 +111,7 @@ def admission_record(state="Shutdown"):
                 "completed_at": "2026-12-10T00:00:00Z",
                 "deadline_monotonic": 120.0,
                 "elapsed_seconds": 0.0,
+                "log_bytes": log_lengths[name],
                 "exit_code": 0,
             }
     return {
@@ -118,6 +129,7 @@ def admission_record(state="Shutdown"):
         "monotonic_deadline": 720.0,
         "elapsed_seconds": 1.0,
         "total_budget_seconds": 720,
+        "first_failed_phase": None,
         "phases": phases,
     }
 
@@ -329,11 +341,13 @@ class FakeOwnedProcess:
 
 
 class FakeProcess:
-    def __init__(self, pid, clock, exit_code, output, hangs, stdout):
+    def __init__(self, pid, clock, exit_code, output, hangs, stdout, duration=0.0):
         self.pid = pid
         self.clock = clock
         self.returncode = None if hangs else exit_code
         self.waited_seconds = 0.0
+        if not hangs:
+            self.clock.advance(duration)
         if output:
             stdout.write(output)
             stdout.flush()
@@ -358,6 +372,11 @@ class FakeSimctlFactory:
         ignore_term=False,
         post_state=None,
         oversized_phase=None,
+        hang_phases=(),
+        phase_durations=None,
+        phase_outputs=None,
+        cleanup_durations=None,
+        phase_observer=None,
     ):
         self.clock = clock
         self.fail_phase = fail_phase
@@ -365,6 +384,11 @@ class FakeSimctlFactory:
         self.ignore_term = ignore_term
         self.post_state = post_state or simulator_inventory("Booted")
         self.oversized_phase = oversized_phase
+        self.hang_phases = set(hang_phases)
+        self.phase_durations = phase_durations or {}
+        self.phase_outputs = phase_outputs or {}
+        self.cleanup_durations = cleanup_durations or {}
+        self.phase_observer = phase_observer
         self.bootstatus_succeeded = False
         self.device_listing_count = 0
         self.calls = []
@@ -392,8 +416,10 @@ class FakeSimctlFactory:
         self.assertion = (start_new_session, shell)
         self.calls.append(self._phase(argv))
         phase = self.calls[-1]
+        if self.phase_observer is not None:
+            self.phase_observer(phase)
         exit_code = 1 if phase == self.fail_phase else 0
-        hangs = phase == self.hang_phase
+        hangs = phase == self.hang_phase or phase in self.hang_phases
         if phase == "bootstatus":
             self.bootstatus_succeeded = exit_code == 0 and not hangs
         if phase in ("post_state", "failure_devices"):
@@ -404,6 +430,7 @@ class FakeSimctlFactory:
             output = json.dumps({"runtimes": inventory["runtimes"]}).encode()
         else:
             output = b""
+        output = self.phase_outputs.get(phase, output)
         if phase == self.oversized_phase:
             output = b"x" * 128
         process = FakeProcess(
@@ -413,7 +440,9 @@ class FakeSimctlFactory:
             output,
             hangs,
             stdout,
+            self.phase_durations.get(phase, 0.0),
         )
+        process.phase = phase
         self.processes.append(process)
         return process
 
@@ -425,6 +454,8 @@ class FakeSimctlFactory:
             return
         self.signals.append(signum)
         process = next(process for process in self.processes if process.pid == pid)
+        if signum == signal.SIGTERM:
+            self.clock.advance(self.cleanup_durations.get(process.phase, 0.0))
         if signum == signal.SIGTERM and self.ignore_term:
             return
         process.returncode = -signum
@@ -598,6 +629,34 @@ class SimulatorSupervisionTests(unittest.TestCase):
             cancellation=cancellation,
         )
 
+    def invoke_boot_cli(self, root, record):
+        selection_path = root / "selection.json"
+        selection_path.write_text(json.dumps(selected_simulator()), encoding="utf-8")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(evidence, "_run_simulator_admission", return_value=record),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = evidence.main(
+                [
+                    "boot",
+                    "--selection",
+                    str(selection_path),
+                    "--log-dir",
+                    str(root / "logs"),
+                    "--output",
+                    str(root / "metadata" / "admission.json"),
+                ]
+            )
+        summary_lines = [
+            line.removeprefix("Simulator admission diagnostics: ")
+            for line in stdout.getvalue().splitlines()
+            if line.startswith("Simulator admission diagnostics: ")
+        ]
+        return exit_code, summary_lines, stderr.getvalue()
+
     def test_shutdown_device_runs_fixed_bounded_boot_sequence_and_records_readiness(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -649,6 +708,86 @@ class SimulatorSupervisionTests(unittest.TestCase):
                 self.assertEqual(record["status"], "failed")
                 self.assertEqual(factory.calls, expected_calls)
                 self.assertNotEqual(record["status"], "ready")
+
+    def test_archived_attempt2_preserves_post_state_as_first_primary_failure(self):
+        bootstatus_output = b"x" * 11082 + b"\nFinished"
+        factory = FakeSimctlFactory(
+            FakeClock(),
+            hang_phases={"post_state", "failure_devices", "failure_runtimes"},
+            phase_durations={"bootstatus": 117.55},
+            phase_outputs={"bootstatus": bootstatus_output, "post_state": b""},
+            cleanup_durations={"post_state": 6.083},
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = self.run_admission(root, factory)
+
+            self.assertEqual(
+                factory.calls,
+                ["boot", "bootstatus", "post_state", "failure_devices", "failure_runtimes"],
+            )
+            self.assertEqual(record["first_failed_phase"], "post_state")
+            self.assertEqual(record["phases"]["bootstatus"]["status"], "success")
+            self.assertEqual(record["phases"]["bootstatus"]["elapsed_seconds"], 117.55)
+            self.assertEqual(record["phases"]["bootstatus"]["log_bytes"], 11091)
+            self.assertEqual(record["phases"]["post_state"]["status"], "timed_out")
+            self.assertAlmostEqual(record["phases"]["post_state"]["elapsed_seconds"], 36.083)
+            self.assertEqual(record["phases"]["post_state"]["log_bytes"], 0)
+            self.assertEqual(record["phases"]["failure_devices"]["status"], "timed_out")
+            self.assertEqual(record["phases"]["failure_runtimes"]["status"], "timed_out")
+            self.assertEqual(record["status"], "timed_out")
+            self.assertEqual(
+                json.loads((root / "logs" / "simulator-admission.log").read_text(encoding="utf-8")),
+                record,
+            )
+
+    def test_archived_attempt3_preserves_bootstatus_failure_despite_booted_diagnostics(self):
+        observed_primary_failures = []
+        root = None
+        factory = FakeSimctlFactory(
+            FakeClock(),
+            hang_phases={"bootstatus"},
+            cleanup_durations={"bootstatus": 5.112},
+            phase_observer=lambda phase: (
+                observed_primary_failures.append(
+                    json.loads(
+                        (root / "logs" / "simulator-admission.log").read_text(encoding="utf-8")
+                    )["first_failed_phase"]
+                )
+                if phase.startswith("failure_")
+                else None
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = self.run_admission(root, factory)
+
+            self.assertEqual(
+                factory.calls,
+                ["boot", "bootstatus", "failure_devices", "failure_runtimes"],
+            )
+            self.assertEqual(record["first_failed_phase"], "bootstatus")
+            self.assertEqual(record["phases"]["bootstatus"]["status"], "timed_out")
+            self.assertEqual(record["phases"]["bootstatus"]["log_bytes"], 0)
+            self.assertAlmostEqual(record["phases"]["bootstatus"]["elapsed_seconds"], 485.112)
+            self.assertEqual(record["phases"]["post_state"]["status"], "not_attempted")
+            self.assertIsNone(record["phases"]["post_state"]["log_bytes"])
+            self.assertEqual(record["phases"]["failure_devices"]["status"], "success")
+            diagnostic_devices = json.loads(
+                (root / "logs" / "simctl-devices-failure.log").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                diagnostic_devices["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-0"][0]["state"],
+                "Booted",
+            )
+            self.assertEqual(record["status"], "timed_out")
+            self.assertEqual(observed_primary_failures, ["bootstatus", "bootstatus"])
+            exit_code, summary_lines, _ = self.invoke_boot_cli(root, record)
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(json.loads(summary_lines[0])["first_failed_phase"], "bootstatus")
+            evidence._verify_admission_diagnostics(
+                root / "logs", record, record["phases"]
+            )
 
     def test_hangs_in_boot_bootstatus_and_post_state_are_bounded(self):
         timeout_values = {
@@ -797,6 +936,8 @@ class SimulatorSupervisionTests(unittest.TestCase):
             factory = FakeSimctlFactory(FakeClock())
             record = self.run_admission(root, factory, state="Creating")
             self.assertEqual(record["status"], "failed")
+            self.assertEqual(record["phases"]["boot"]["status"], "failed")
+            self.assertEqual(record["first_failed_phase"], "boot")
             self.assertNotIn("boot", factory.calls)
 
         wrong_runtime = simulator_inventory("Booted")
@@ -817,7 +958,73 @@ class SimulatorSupervisionTests(unittest.TestCase):
                 record = self.run_admission(root, factory)
                 self.assertEqual(record["status"], "failed")
                 self.assertEqual(record["phases"]["post_state"]["status"], "failed")
+                self.assertEqual(record["first_failed_phase"], "post_state")
                 self.assertNotEqual(record["status"], "ready")
+
+    def test_log_byte_observations_distinguish_empty_missing_and_unsafe_logs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            log_dir = Path(temporary) / "logs"
+            log_dir.mkdir()
+            path = log_dir / "simulator-bootstatus.log"
+            path.write_bytes(b"")
+            self.assertEqual(evidence._phase_log_bytes(log_dir, "bootstatus"), 0)
+            path.write_bytes(b"Finished\n")
+            self.assertEqual(
+                evidence._phase_log_bytes(log_dir, "bootstatus"),
+                len(b"Finished\n"),
+            )
+            path.unlink()
+            self.assertIsNone(evidence._phase_log_bytes(log_dir, "bootstatus"))
+            path.mkdir()
+            with self.assertRaisesRegex(evidence.EvidenceError, "not a regular file"):
+                evidence._phase_log_bytes(log_dir, "bootstatus")
+            path.rmdir()
+            target = log_dir / "target.log"
+            target.write_bytes(b"safe")
+            try:
+                path.symlink_to(target)
+            except OSError:
+                self.skipTest("symlink creation is unavailable on this Windows host")
+            with self.assertRaisesRegex(evidence.EvidenceError, "is a symlink"):
+                evidence._phase_log_bytes(log_dir, "bootstatus")
+
+    def test_boot_cli_emits_bounded_structured_summary_and_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock(), fail_phase="boot")
+            record = self.run_admission(root, factory)
+            exit_code, summary_lines, stderr = self.invoke_boot_cli(root, record)
+            self.assertEqual(exit_code, 1)
+            self.assertIn("simulator admission did not reach a verified ready state", stderr)
+            self.assertEqual(len(summary_lines), 1)
+            self.assertLessEqual(len(summary_lines[0].encode("utf-8")), evidence.MAX_ADMISSION_SUMMARY_BYTES)
+            summary = json.loads(summary_lines[0])
+            self.assertEqual(summary["first_failed_phase"], "boot")
+            self.assertEqual(
+                [phase["name"] for phase in summary["phases"]],
+                list(evidence.ADMISSION_PHASE_NAMES),
+            )
+            self.assertNotIn("reason", summary["phases"][0])
+            for summarized in summary["phases"]:
+                stored = record["phases"][summarized["name"]]
+                for key in (
+                    "status",
+                    "timeout_seconds",
+                    "elapsed_seconds",
+                    "exit_code",
+                    "signal",
+                    "log_bytes",
+                ):
+                    self.assertEqual(summarized[key], stored[key])
+                if stored["termination"] is not None:
+                    self.assertEqual(
+                        summarized["cleanup"]["cleanup_complete"],
+                        stored["termination"]["cleanup_complete"],
+                    )
+                    self.assertEqual(
+                        summarized["cleanup"]["reaped"],
+                        stored["termination"]["reaped"],
+                    )
 
     def test_posix_parent_child_group_termination(self):
         if sys.platform != "darwin":
@@ -1357,6 +1564,163 @@ class PayloadVerificationTests(unittest.TestCase):
                 reseal_payload(root)
                 with self.assertRaises(evidence.EvidenceError):
                     evidence._verify_directory(root)
+
+    def test_admission_failure_phase_and_log_bytes_are_recomputed(self):
+        for mode in (
+            "wrong_first_failed_phase",
+            "missing_success_bytes",
+            "wrong_success_bytes",
+            "bytes_for_unattempted_phase",
+        ):
+            temporary = tempfile.TemporaryDirectory()
+            root = Path(temporary.name) / "payload"
+            root.mkdir()
+            with temporary, self.subTest(mode=mode):
+                make_complete_payload(root, expected_xml())
+                admission_path = root / "logs" / "simulator-admission.log"
+                environment_path = root / "environment.json"
+                admission = json.loads(admission_path.read_text(encoding="utf-8"))
+                if mode == "wrong_first_failed_phase":
+                    admission["first_failed_phase"] = "post_state"
+                elif mode == "missing_success_bytes":
+                    admission["phases"]["bootstatus"].pop("log_bytes")
+                elif mode == "wrong_success_bytes":
+                    admission["phases"]["bootstatus"]["log_bytes"] += 1
+                else:
+                    admission["phases"]["failure_devices"]["log_bytes"] = 0
+                admission_path.write_text(json.dumps(admission, sort_keys=True), encoding="utf-8")
+                environment = json.loads(environment_path.read_text(encoding="utf-8"))
+                environment["admission"] = admission
+                environment_path.write_text(json.dumps(environment), encoding="utf-8")
+                reseal_payload(root)
+                with self.assertRaises(evidence.EvidenceError):
+                    evidence._verify_directory(root)
+
+    def test_failed_admission_collection_preserves_diagnostics_and_stays_nonpassing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            factory = FakeSimctlFactory(FakeClock(), hang_phases={"bootstatus"})
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "simctl-runtimes.log").write_text(
+                json.dumps({"runtimes": simulator_inventory("Shutdown")["runtimes"]}),
+                encoding="utf-8",
+            )
+            (root / "metadata").mkdir()
+            admission = evidence._run_simulator_admission(
+                selected_simulator(),
+                logs,
+                root / "metadata" / "admission.json",
+                process_factory=factory,
+                monotonic=factory.clock.monotonic,
+                utc_now=factory.clock.utc_now,
+                kill_group=factory.kill_group,
+            )
+            input_dir = root / "input"
+            output = root / "payload"
+            xml = input_dir / "xml"
+            xml.mkdir(parents=True)
+            identity_path = input_dir / "identity.json"
+            environment_path = input_dir / "environment.json"
+            task_log = input_dir / "missing-gradle.log"
+            identity_path.write_text(json.dumps(valid_identity()), encoding="utf-8")
+            environment_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "status": admission["status"],
+                        "simulator": selected_simulator(),
+                        "admission": admission,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            github_output = root / "github-output"
+            args = type(
+                "Args",
+                (),
+                {
+                    "output": output,
+                    "identity": identity_path,
+                    "environment": environment_path,
+                    "task_log": task_log,
+                    "log_dir": logs,
+                    "xml_dir": xml,
+                    "exit_code": 125,
+                    "simulator_udid": SIMULATOR_UUID,
+                    "started_at": "",
+                    "completed_at": "",
+                },
+            )()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(github_output)}):
+                evidence.collect(args)
+
+            collected = json.loads(
+                (output / "logs" / "simulator-admission.log").read_text(encoding="utf-8")
+            )
+            self.assertEqual(collected, admission)
+            self.assertEqual(
+                (output / "logs" / "simctl-devices-failure.log").read_bytes(),
+                (logs / "simctl-devices-failure.log").read_bytes(),
+            )
+            evidence._verify_admission_diagnostics(
+                output / "logs", collected, collected["phases"]
+            )
+            self.assertIn("validation_passed=false", github_output.read_text(encoding="utf-8"))
+            self.assertFalse(json.loads((output / "cases.json").read_text(encoding="utf-8"))["passed"])
+
+    def test_failed_admission_cannot_be_promoted_by_valid_binary_tasks_or_xml(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            make_complete_payload(source, expected_xml())
+            admission_path = source / "logs" / "simulator-admission.log"
+            environment_path = source / "environment.json"
+            admission = json.loads(admission_path.read_text(encoding="utf-8"))
+            admission["status"] = "timed_out"
+            admission["first_failed_phase"] = "bootstatus"
+            admission["phases"]["bootstatus"]["status"] = "timed_out"
+            admission["phases"]["bootstatus"]["exit_code"] = None
+            admission["phases"]["bootstatus"]["reason"] = "synthetic timeout"
+            admission["phases"]["post_state"]["status"] = "not_attempted"
+            admission["phases"]["post_state"]["log_bytes"] = None
+            (source / "logs" / "simctl-devices-after.log").unlink()
+            admission_path.write_text(json.dumps(admission, sort_keys=True), encoding="utf-8")
+            environment = json.loads(environment_path.read_text(encoding="utf-8"))
+            environment["status"] = "timed_out"
+            environment["admission"] = admission
+            environment_path.write_text(json.dumps(environment), encoding="utf-8")
+            task_log = source / "logs" / "gradle-apple.log"
+            outcomes = json.loads((source / "outcomes.json").read_text(encoding="utf-8"))
+            github_output = root / "github-output"
+            output = root / "collected"
+            args = type(
+                "Args",
+                (),
+                {
+                    "output": output,
+                    "identity": source / "identity.json",
+                    "environment": environment_path,
+                    "task_log": task_log,
+                    "log_dir": source / "logs",
+                    "xml_dir": source / "xml",
+                    "exit_code": 0,
+                    "simulator_udid": SIMULATOR_UUID,
+                    "started_at": outcomes["started_at"],
+                    "completed_at": outcomes["completed_at"],
+                },
+            )()
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(github_output)}):
+                evidence.collect(args)
+
+            self.assertTrue(json.loads((output / "cases.json").read_text(encoding="utf-8"))["passed"])
+            self.assertTrue(
+                json.loads((output / "environment.json").read_text(encoding="utf-8"))[
+                    "test_binary"
+                ]["sha256"]
+            )
+            self.assertIn("validation_passed=false", github_output.read_text(encoding="utf-8"))
 
     def test_missing_extra_traversal_and_symlink_payload_files_fail(self):
         for mode in ("missing", "extra", "traversal", "symlink"):

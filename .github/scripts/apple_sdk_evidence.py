@@ -14,6 +14,7 @@ import select
 import shutil
 import subprocess
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -28,6 +29,7 @@ MAX_XML_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_TESTCASES = 10_000
 MAX_LOG_BYTES = 100 * 1024 * 1024
 MAX_ADMISSION_LOG_BYTES = 10 * 1024 * 1024
+MAX_ADMISSION_SUMMARY_BYTES = 8 * 1024
 SCHEMA_VERSION = 3
 TEST_BINARY_PATH = "meetings-sdk/build/bin/iosSimulatorArm64/debugTest/test.kexe"
 SIMCTL = ("/usr/bin/xcrun", "simctl")
@@ -53,6 +55,7 @@ ADMISSION_PHASE_NAMES = (
     "failure_devices",
     "failure_runtimes",
 )
+PRIMARY_ADMISSION_PHASE_NAMES = ("boot", "bootstatus", "post_state")
 EXPECTED_TASKS = (
     ":meetings-sdk:compileKotlinIosArm64",
     ":meetings-sdk:compileKotlinIosSimulatorArm64",
@@ -207,6 +210,7 @@ def _phase_record(name: str, spec: dict[str, object]) -> dict[str, object]:
         "completed_at": None,
         "deadline_monotonic": None,
         "elapsed_seconds": 0.0,
+        "log_bytes": None,
         "exit_code": None,
         "signal": None,
         "reason": None,
@@ -215,8 +219,47 @@ def _phase_record(name: str, spec: dict[str, object]) -> dict[str, object]:
 
 
 def _persist_admission(record: dict[str, object], log_path: Path, output_path: Path) -> None:
+    record["first_failed_phase"] = _first_failed_admission_phase(record["phases"])
     _atomic_write_json(log_path, record)
     _atomic_write_json(output_path, record)
+
+
+def _first_failed_admission_phase(phases: object) -> str | None:
+    if not isinstance(phases, dict):
+        return None
+    for name in PRIMARY_ADMISSION_PHASE_NAMES:
+        phase = phases.get(name)
+        if isinstance(phase, dict) and phase.get("status") in {
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
+            return name
+    return None
+
+
+def _phase_log_bytes(log_dir: Path, name: str) -> int | None:
+    path = log_dir / str(_phase_specs("00000000-0000-0000-0000-000000000000")[name]["log"])
+    try:
+        file_status = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise EvidenceError("cannot inspect admission command log") from error
+    if stat.S_ISLNK(file_status.st_mode):
+        raise EvidenceError("admission command log is a symlink")
+    if not stat.S_ISREG(file_status.st_mode):
+        raise EvidenceError("admission command log is not a regular file")
+    return file_status.st_size
+
+
+def _record_phase_log_bytes(phase: dict[str, object], log_dir: Path, name: str) -> None:
+    try:
+        phase["log_bytes"] = _phase_log_bytes(log_dir, name)
+    except EvidenceError as error:
+        phase["status"] = "failed"
+        phase["reason"] = str(error)
+        phase["log_bytes"] = None
 
 
 def _append_boot_attempted() -> None:
@@ -540,6 +583,7 @@ def _run_admission_phase(
         phase["reason"] = cancellation_reason
         phase["completed_at"] = utc_now()
         phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        _record_phase_log_bytes(phase, log_dir, name)
         _persist_admission(record, log_path, output_path)
         return False
     if remaining <= 0:
@@ -547,6 +591,7 @@ def _run_admission_phase(
         phase["reason"] = "overall admission deadline expired before command start"
         phase["completed_at"] = utc_now()
         phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        _record_phase_log_bytes(phase, log_dir, name)
         _persist_admission(record, log_path, output_path)
         return False
 
@@ -556,6 +601,7 @@ def _run_admission_phase(
         phase["reason"] = "command log path is a symlink"
         phase["completed_at"] = utc_now()
         phase["elapsed_seconds"] = max(0.0, monotonic() - started)
+        phase["log_bytes"] = None
         _persist_admission(record, log_path, output_path)
         return False
 
@@ -631,6 +677,12 @@ def _run_admission_phase(
 
     phase["status"] = terminal_status
     phase["reason"] = terminal_reason
+    _record_phase_log_bytes(phase, log_dir, name)
+    if phase["status"] == "failed":
+        terminal_status = "failed"
+        terminal_reason = phase["reason"]
+    phase["status"] = terminal_status
+    phase["reason"] = terminal_reason
     phase["termination"] = termination
     phase["completed_at"] = utc_now()
     phase["elapsed_seconds"] = max(0.0, monotonic() - started)
@@ -677,6 +729,7 @@ def _run_simulator_admission(
         "completed_at": None,
         "monotonic_deadline": None,
         "elapsed_seconds": 0.0,
+        "first_failed_phase": None,
         "total_budget_seconds": ADMISSION_BUDGET_SECONDS,
         "phases": {
             name: _phase_record(name, specs[name])
@@ -697,7 +750,9 @@ def _run_simulator_admission(
         record["status"] = "failed"
         record["reason"] = f"unsupported initial simulator state: {state}"
         boot = record["phases"]["boot"]
+        boot["status"] = "failed"
         boot["reason"] = "unsupported initial simulator state"
+        _persist_admission(record, log_path, output_path)
         for name in ("failure_devices", "failure_runtimes"):
             _run_admission_phase(
                 record, name, log_dir, log_path, output_path, total_deadline,
@@ -767,13 +822,8 @@ def _run_simulator_admission(
         if boot_succeeded and bootstatus_succeeded and post_state_succeeded:
             record["status"] = "ready"
         else:
-            failed_phases = [
-                phase for phase in record["phases"].values()
-                if phase["status"] in {"failed", "timed_out", "cancelled"}
-            ]
-            record["status"] = (
-                failed_phases[-1]["status"] if failed_phases else "failed"
-            )
+            failed_phase = record["phases"][record["first_failed_phase"]]
+            record["status"] = failed_phase["status"]
 
         if record["status"] != "ready":
             for name in ("failure_devices", "failure_runtimes"):
@@ -1179,8 +1229,6 @@ def _verify_admission_evidence(
         raise EvidenceError("environment admission metadata differs from raw admission record")
     if (
         admission.get("schema_version") != 1
-        or admission.get("status") != "ready"
-        or environment.get("status") != "ready"
         or admission.get("udid") != simulator.get("udid")
         or admission.get("runtime_identifier") != simulator.get("runtime_identifier")
         or admission.get("runtime_version") != simulator.get("runtime_version")
@@ -1189,6 +1237,16 @@ def _verify_admission_evidence(
         or not _valid_utc_interval(admission.get("started_at"), admission.get("completed_at"))
     ):
         raise EvidenceError("simulator admission identity or terminal state is invalid")
+    phases = admission.get("phases")
+    if not isinstance(phases, dict) or set(phases) != set(ADMISSION_PHASE_NAMES):
+        raise EvidenceError("simulator admission phase inventory is incomplete")
+    _verify_admission_diagnostics(root / "logs", admission, phases)
+    if (
+        admission.get("status") != "ready"
+        or environment.get("status") != "ready"
+        or admission.get("first_failed_phase") is not None
+    ):
+        raise EvidenceError("simulator admission did not pass its primary readiness phases")
     elapsed = admission.get("elapsed_seconds")
     if (
         not isinstance(elapsed, (int, float))
@@ -1200,9 +1258,6 @@ def _verify_admission_evidence(
     ):
         raise EvidenceError("simulator admission exceeded or omitted its total deadline")
 
-    phases = admission.get("phases")
-    if not isinstance(phases, dict) or set(phases) != set(ADMISSION_PHASE_NAMES):
-        raise EvidenceError("simulator admission phase inventory is incomplete")
     initial_state = simulator.get("state_before_boot")
     if initial_state == "Shutdown":
         if admission.get("boot_attempted") is not True or admission.get("already_booted") is not False:
@@ -1257,6 +1312,8 @@ def _verify_successful_phase(phase: object, spec: dict[str, object]) -> None:
         or phase.get("signal") is not None
         or phase.get("reason") is not None
         or phase.get("termination") is not None
+        or not isinstance(phase.get("log_bytes"), int)
+        or isinstance(phase.get("log_bytes"), bool)
         or not _valid_utc_interval(phase.get("started_at"), phase.get("completed_at"))
     ):
         raise EvidenceError("simulator admission command did not complete successfully")
@@ -1275,6 +1332,116 @@ def _verify_successful_phase(phase: object, spec: dict[str, object]) -> None:
         or elapsed > timeout
     ):
         raise EvidenceError("simulator admission phase deadline evidence is invalid")
+
+
+def _admission_summary(record: dict[str, object]) -> dict[str, object]:
+    phases = record.get("phases")
+    summary_phases = []
+    for name in ADMISSION_PHASE_NAMES:
+        phase = phases.get(name) if isinstance(phases, dict) else None
+        if not isinstance(phase, dict):
+            phase = {}
+        status = phase.get("status")
+        if status not in {
+            "not_attempted",
+            "running",
+            "success",
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
+            status = "invalid"
+        termination = phase.get("termination")
+        cleanup = None
+        if isinstance(termination, dict):
+            group_state = termination.get("group_state")
+            cleanup = {
+                "cleanup_complete": termination.get("cleanup_complete")
+                if isinstance(termination.get("cleanup_complete"), bool)
+                else None,
+                "group_state": group_state
+                if group_state in {"absent", "zombie_only", "live", "unknown"}
+                else "invalid",
+                "reaped": termination.get("reaped")
+                if isinstance(termination.get("reaped"), bool)
+                else None,
+            }
+        summary_phases.append(
+            {
+                "cleanup": cleanup,
+                "elapsed_seconds": phase.get("elapsed_seconds")
+                if isinstance(phase.get("elapsed_seconds"), (int, float))
+                and not isinstance(phase.get("elapsed_seconds"), bool)
+                else None,
+                "exit_code": phase.get("exit_code")
+                if isinstance(phase.get("exit_code"), int)
+                and not isinstance(phase.get("exit_code"), bool)
+                else None,
+                "log_bytes": phase.get("log_bytes")
+                if isinstance(phase.get("log_bytes"), int)
+                and not isinstance(phase.get("log_bytes"), bool)
+                else None,
+                "name": name,
+                "signal": phase.get("signal")
+                if isinstance(phase.get("signal"), int)
+                and not isinstance(phase.get("signal"), bool)
+                else None,
+                "status": status,
+                "timeout_seconds": phase.get("timeout_seconds")
+                if isinstance(phase.get("timeout_seconds"), (int, float))
+                and not isinstance(phase.get("timeout_seconds"), bool)
+                else None,
+            }
+        )
+    return {
+        "first_failed_phase": record.get("first_failed_phase")
+        if record.get("first_failed_phase") in PRIMARY_ADMISSION_PHASE_NAMES
+        else None,
+        "phases": summary_phases,
+        "status": record.get("status")
+        if record.get("status") in {"ready", "failed", "timed_out", "cancelled"}
+        else "admission_incomplete",
+    }
+
+
+def _verify_admission_diagnostics(
+    log_dir: Path,
+    admission: dict[str, object],
+    phases: dict[str, object],
+) -> None:
+    if admission.get("first_failed_phase") != _first_failed_admission_phase(phases):
+        raise EvidenceError("first failed admission phase does not match primary phase records")
+    specs = _phase_specs(str(admission.get("udid", "")))
+    for name in ADMISSION_PHASE_NAMES:
+        phase = phases[name]
+        if not isinstance(phase, dict):
+            raise EvidenceError("simulator admission phase is malformed")
+        if phase.get("phase") != name or phase.get("log") != specs[name]["log"]:
+            raise EvidenceError("simulator admission phase identity is invalid")
+        status = phase.get("status")
+        if status not in {
+            "not_attempted",
+            "running",
+            "success",
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
+            raise EvidenceError("simulator admission phase status is invalid")
+        observed_bytes = phase.get("log_bytes")
+        if status in {"not_attempted", "running"}:
+            if observed_bytes is not None:
+                raise EvidenceError("uncompleted admission phase has a log byte observation")
+            continue
+        expected_bytes = _phase_log_bytes(log_dir, name)
+        if observed_bytes != expected_bytes or (
+            observed_bytes is not None
+            and (not isinstance(observed_bytes, int) or isinstance(observed_bytes, bool))
+        ):
+            raise EvidenceError(
+                f"admission phase log byte observation is inconsistent: {name} "
+                f"(recorded={observed_bytes!r}, observed={expected_bytes!r})"
+            )
 
 
 def _verify_execution_logs(root: Path, identity: dict[str, object], environment: dict[str, object], outcomes: dict[str, object]) -> None:
@@ -1683,6 +1850,14 @@ def boot(args: argparse.Namespace) -> None:
         )
     print(f"Simulator admission status: {record['status']}")
     if record["status"] != "ready":
+        summary_text = json.dumps(
+            _admission_summary(record), sort_keys=True, separators=(",", ":")
+        )
+        if len(summary_text.encode("utf-8")) > MAX_ADMISSION_SUMMARY_BYTES:
+            raise EvidenceError("simulator admission diagnostic summary exceeded its fixed bound")
+        print(
+            "Simulator admission diagnostics: " + summary_text
+        )
         raise EvidenceError("simulator admission did not reach a verified ready state")
 
 
