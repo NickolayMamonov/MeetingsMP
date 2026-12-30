@@ -740,6 +740,14 @@ class SimulatorSupervisionTests(unittest.TestCase):
                 json.loads((root / "logs" / "simulator-admission.log").read_text(encoding="utf-8")),
                 record,
             )
+            exit_code, summary_lines, _ = self.invoke_boot_cli(root, record)
+            self.assertEqual(exit_code, 1)
+            summary = json.loads(summary_lines[0])
+            self.assertEqual(summary["first_failed_phase"], "post_state")
+            self.assertEqual(summary["status"], "timed_out")
+            summary_phases = {phase["name"]: phase for phase in summary["phases"]}
+            self.assertEqual(summary_phases["bootstatus"]["log_bytes"], 11091)
+            self.assertEqual(summary_phases["post_state"]["log_bytes"], 0)
 
     def test_archived_attempt3_preserves_bootstatus_failure_despite_booted_diagnostics(self):
         observed_primary_failures = []
