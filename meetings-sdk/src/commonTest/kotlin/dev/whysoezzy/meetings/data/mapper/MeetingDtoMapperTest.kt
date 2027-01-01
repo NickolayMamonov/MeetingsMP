@@ -5,7 +5,9 @@ import dev.whysoezzy.meetingssdk.models.dto.CommunityHostDto
 import dev.whysoezzy.meetingssdk.models.dto.MeetingAddressDto
 import dev.whysoezzy.meetingssdk.models.dto.MeetingDto
 import dev.whysoezzy.meetingssdk.models.dto.MeetingTagDto
+import dev.whysoezzy.meetingssdk.models.dto.PersonDto
 import dev.whysoezzy.meetingssdk.models.dto.PersonHostDto
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -111,6 +113,39 @@ class MeetingDtoMapperTest {
     }
 
     @Test
+    fun meetingDto_jsonToDomain_preservesExplicitMetadataAndTimeDate() {
+        listOf(
+            Triple("MANUAL", "https://example.com/manual", false),
+            Triple("TIMEPAD", "https://timepad.ru/event/123", true),
+            Triple("INTERNAL", "https://example.com/internal", false),
+        ).forEach { (source, externalUrl, isOnline) ->
+            val dto = Json.decodeFromString<MeetingDto>(
+                metadataMeetingJson(
+                    """"source": "$source", "externalUrl": "$externalUrl", "isOnline": $isOnline""",
+                ),
+            )
+
+            val meeting = dto.toDomain()
+
+            assertEquals(source, meeting.source)
+            assertEquals(externalUrl, meeting.externalUrl)
+            assertEquals(isOnline, meeting.isOnline)
+            assertEquals(1718668800123L, meeting.time)
+            assertEquals("2024-06-18", meeting.date)
+        }
+    }
+
+    @Test
+    fun meetingDto_jsonToDomain_omittedMetadataDefaultsCorrectly() {
+        val meeting = Json.decodeFromString<MeetingDto>(metadataMeetingJson()).toDomain()
+
+        assertEquals("INTERNAL", meeting.source)
+        assertNull(meeting.externalUrl)
+        assertFalse(meeting.isOnline)
+        assertEquals(0, meeting.capacity)
+    }
+
+    @Test
     fun meetingDto_toDomain_timepadOnlineMeeting_noLocation() {
         val meeting = timepadMeetingDto.toDomain()
 
@@ -123,6 +158,36 @@ class MeetingDtoMapperTest {
 
         assertNull(meeting.personHost, "TIMEPAD meeting should have null personHost")
         assertTrue(meeting.participants.isEmpty(), "TIMEPAD meeting should have empty participants")
+    }
+
+    @Test
+    fun meetingDto_toDomain_nullHostsAndNonEmptyParticipants_preservesConversions() {
+        val dto = internalMeetingDto.copy(
+            personHost = null,
+            communityHost = null,
+            participants = listOf(
+                PersonDto(
+                    id = 201L,
+                    name = "Grace",
+                    surname = "Hopper",
+                    imageUrl = "https://example.com/grace.png",
+                    bio = "Compiler pioneer",
+                    role = "Speaker",
+                ),
+            ),
+        )
+
+        val meeting = dto.toDomain()
+
+        assertNull(meeting.personHost)
+        assertNull(meeting.communityHost)
+        assertEquals(1, meeting.participants.size)
+        assertEquals(201L, meeting.participants.single().id)
+        assertEquals("Grace", meeting.participants.single().name)
+        assertEquals("Hopper", meeting.participants.single().surname)
+        assertEquals("https://example.com/grace.png", meeting.participants.single().avatarUrl)
+        assertEquals("Compiler pioneer", meeting.participants.single().bio)
+        assertEquals("Speaker", meeting.participants.single().role)
     }
 
     @Test
@@ -212,4 +277,26 @@ class MeetingDtoMapperTest {
         assertEquals(MeetingStatus.DRAFT, "DRAFT".toMeetingStatus())
         assertEquals(MeetingStatus.ACTIVE, "unknown".toMeetingStatus())
     }
+
+    private fun metadataMeetingJson(
+        metadata: String = "",
+    ): String =
+        """
+        {
+            "id": 19,
+            "imageUrl": "",
+            "title": "Metadata meeting",
+            "description": "",
+            "time": 1718668800123,
+            "date": "2024-06-18",
+            "address": {"address": "", "latitude": 0.0, "longitude": 0.0},
+            "tags": [],
+            "personHost": null,
+            "communityHost": null,
+            "participants": [],
+            "meetingStatus": "ACTIVE",
+            "isUserInParticipants": false
+            ${if (metadata.isNotEmpty()) ",$metadata" else ""}
+        }
+        """.trimIndent()
 }
