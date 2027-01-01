@@ -230,6 +230,14 @@ class ModelsSerializationTest {
         assertEquals("\"2024-06-18\"", encodedObject.getValue("date").toString())
     }
 
+    @Test
+    fun meetingDto_serialization_omitsNullCapacityWhenEncodingDefaultsDisabled() {
+        val dto = completeMeetingDto().copy(capacity = null)
+        val encoded = Json { encodeDefaults = false }.encodeToJsonElement(dto) as JsonObject
+
+        assertFalse("capacity" in encoded)
+    }
+
     private fun completeMeetingDto() =
         MeetingDto(
             id = 1234567890123L,
